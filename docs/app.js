@@ -14,6 +14,7 @@ let recordTimer = null;
 
 // Resolver for MediaPipe callback — set once, resolved per-frame
 let mpResolve = null;
+let isProcessing = false;
 
 const MODEL_PATH  = 'model/gesture_classifier.onnx';
 const META_PATH   = 'model/model_meta.json';
@@ -387,9 +388,14 @@ function topK(probs, k) {
 
 // --- Pipeline ---
 async function recognizeVideo() {
+    if (isProcessing) {
+        console.log('[RSL] Already processing, ignoring click');
+        return;
+    }
     const videoEl = document.getElementById('previewVideo');
     if (!videoEl.src && !videoEl.currentSrc) return;
 
+    isProcessing = true;
     document.getElementById('progressPanel').style.display = '';
     document.getElementById('resultsPanel').style.display = 'none';
     document.getElementById('btnRecognize').disabled = true;
@@ -407,12 +413,16 @@ async function recognizeVideo() {
         }
 
         setProgress(70, 'Препроцессинг...');
+        console.log('[RSL] Preprocessing', frames.length, 'frames...');
         const input = preprocessLandmarks(frames);
+        console.log('[RSL] Preprocessed, tensor size:', input.length);
 
         setProgress(85, 'Классификация (ONNX)...');
         const logits = await runInference(input);
+        console.log('[RSL] Inference done, logits length:', logits.length);
         const probs = softmax(Array.from(logits));
         const top = topK(probs, TOP_K);
+        console.log('[RSL] Top results:', top.map(r => meta.id2label[String(r.idx)] + ' (' + (r.prob*100).toFixed(1) + '%)'));
 
         setProgress(100, 'Готово');
         showResults(top);
@@ -421,6 +431,7 @@ async function recognizeVideo() {
         setProgress(0, 'Ошибка: ' + err.message);
         console.error('[RSL] Pipeline error:', err);
     } finally {
+        isProcessing = false;
         document.getElementById('btnRecognize').disabled = false;
     }
 }
