@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>RSL Recognizer — Распознавание русского жестового языка</title>
+    <link rel="stylesheet" href="style.css">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+</head>
+<body>
+
+<div class="loading-overlay" id="loadingOverlay">
+    <div class="spinner"></div>
+    <div class="loading-text" id="loadingText">Загрузка модели...</div>
+</div>
+
+<div class="container">
+    <header>
+        <h1>Распознавание русского жестового языка</h1>
+        <p>Загрузите видео с жестом из словаря Slovo (1000 классов) — модель определит жест по landmarks руки</p>
+    </header>
+
+    <!-- Mode Selection -->
+    <div class="mode-tabs">
+        <button class="mode-tab active" data-mode="upload" onclick="switchMode('upload')">
+            Загрузить видео
+        </button>
+        <button class="mode-tab" data-mode="webcam" onclick="switchMode('webcam')">
+            Веб-камера
+        </button>
+    </div>
+
+    <!-- Upload Mode -->
+    <div class="panel" id="uploadPanel">
+        <div class="upload-area" id="uploadArea" onclick="document.getElementById('fileInput').click()">
+            <div class="upload-icon">&#128249;</div>
+            <p>Нажмите или перетащите видео</p>
+            <p class="formats">MP4, WebM, AVI, MOV</p>
+        </div>
+        <input type="file" id="fileInput" accept="video/*">
+    </div>
+
+    <!-- Webcam Mode -->
+    <div class="panel webcam-section" id="webcamPanel">
+        <div class="video-container" id="webcamContainer" style="display: block;">
+            <video id="webcamVideo" autoplay playsinline muted></video>
+            <canvas id="webcamOverlay"></canvas>
+        </div>
+        <div class="webcam-controls">
+            <button class="btn btn-primary" id="btnStartCam" onclick="startWebcam()">
+                Включить камеру
+            </button>
+            <button class="btn btn-danger" id="btnRecord" onclick="toggleRecording()" disabled>
+                Записать жест (2 сек)
+            </button>
+            <button class="btn btn-secondary" id="btnStopCam" onclick="stopWebcam()" style="display:none;">
+                Выключить
+            </button>
+        </div>
+    </div>
+
+    <!-- Video Preview -->
+    <div class="panel" id="previewPanel" style="display:none;">
+        <h2><span class="icon">&#127916;</span> Видео</h2>
+        <div class="video-container" id="videoContainer" style="display:block;">
+            <video id="previewVideo" controls></video>
+            <canvas id="overlayCanvas"></canvas>
+        </div>
+        <div style="margin-top:12px; display:flex; gap:10px; justify-content:center;">
+            <button class="btn btn-primary" id="btnRecognize" onclick="recognizeVideo()">
+                Распознать жест
+            </button>
+            <button class="btn btn-secondary" onclick="resetUI()">
+                Загрузить другое
+            </button>
+        </div>
+    </div>
+
+    <!-- Progress -->
+    <div class="panel progress-section" id="progressPanel">
+        <h2><span class="icon">&#9881;</span> Обработка</h2>
+        <div class="progress-bar-container">
+            <div class="progress-bar" id="progressBar"></div>
+        </div>
+        <p class="progress-text" id="progressText">Извлечение landmarks...</p>
+    </div>
+
+    <!-- Results -->
+    <div class="panel results-section" id="resultsPanel">
+        <h2><span class="icon">&#9989;</span> Результат</h2>
+        <div id="resultsContainer"></div>
+    </div>
+
+    <footer>
+        <p>Дипломный проект — Распознавание РЯЖ</p>
+        <p>Модель: TransformerClassifier, 1000 классов, датасет <a href="https://github.com/hukenovs/slovo" target="_blank">Slovo</a></p>
+        <p>MediaPipe Hands + ONNX Runtime Web</p>
+    </footer>
+</div>
+
+<!-- MediaPipe Hands -->
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.min.js" crossorigin></script>
+<!-- ONNX Runtime Web -->
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.17.0/dist/ort.min.js"></script>
+<!-- App -->
+<script src="app.js"></script>
+
+</body>
+</html>

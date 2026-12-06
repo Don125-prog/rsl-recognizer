@@ -1,0 +1,18 @@
+# Notebooks and research (kept locally)
+*.ipynb
+research_overview.md
+
+# Data
+slovo_data/
+slovo_export.zip
+pipeline_export/
+export/
+
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# OS
+.DS_Store
+Thumbs.db

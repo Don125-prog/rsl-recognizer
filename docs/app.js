@@ -1,0 +1,466 @@
+/* ===================================================================
+   RSL Recognizer — app.js
+   Video → MediaPipe Hands → ONNX Classifier → Gloss
+   =================================================================== */
+
+// --- Global State ---
+let onnxSession = null;
+let meta = null;       // { id2label, norm_mean, norm_std, seq_length, n_features }
+let mpHands = null;
+let webcamStream = null;
+let isRecording = false;
+let recordedFrames = [];
+let recordTimer = null;
+
+const MODEL_PATH  = 'model/gesture_classifier.onnx';
+const META_PATH   = 'model/model_meta.json';
+const SEQ_LENGTH  = 64;
+const N_FEATURES  = 63;
+const TOP_K       = 5;
+
+// --- Init ---
+window.addEventListener('DOMContentLoaded', init);
+
+async function init() {
+    showLoading('Загрузка метаданных модели...');
+    try {
+        // 1. Load metadata
+        const resp = await fetch(META_PATH);
+        if (!resp.ok) throw new Error('Не удалось загрузить model_meta.json');
+        const raw = await resp.json();
+        meta = {
+            id2label:  raw.id2label || {},
+            norm_mean: new Float32Array(raw.norm_mean || []),
+            norm_std:  new Float32Array(raw.norm_std  || []),
+            seq_length: raw.seq_length || SEQ_LENGTH,
+            n_features: raw.n_features || N_FEATURES,
+        };
+        // Fix std zeros
+        for (let i = 0; i < meta.norm_std.length; i++) {
+            if (meta.norm_std[i] < 1e-6) meta.norm_std[i] = 1.0;
+        }
+
+        // 2. Load ONNX model
+        showLoading('Загрузка ONNX модели (14 МБ)...');
+        onnxSession = await ort.InferenceSession.create(MODEL_PATH, {
+            executionProviders: ['wasm'],
+        });
+
+        // 3. Init MediaPipe Hands
+        showLoading('Инициализация MediaPipe Hands...');
+        mpHands = new Hands({
+            locateFile: (file) =>
+                `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${file}`,
+        });
+        mpHands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5,
+        });
+
+        hideLoading();
+        setupDragDrop();
+        setupFileInput();
+    } catch (err) {
+        document.getElementById('loadingText').textContent =
+            'Ошибка загрузки: ' + err.message;
+        console.error(err);
+    }
+}
+
+// --- UI Helpers ---
+function showLoading(text) {
+    const el = document.getElementById('loadingOverlay');
+    el.classList.remove('hidden');
+    document.getElementById('loadingText').textContent = text;
+}
+function hideLoading() {
+    document.getElementById('loadingOverlay').classList.add('hidden');
+}
+
+function switchMode(mode) {
+    document.querySelectorAll('.mode-tab').forEach(t => t.classList.remove('active'));
+    document.querySelector(`.mode-tab[data-mode="${mode}"]`).classList.add('active');
+
+    document.getElementById('uploadPanel').style.display = mode === 'upload' ? '' : 'none';
+    document.getElementById('webcamPanel').style.display = mode === 'webcam' ? '' : 'none';
+    if (mode === 'upload') stopWebcam();
+}
+
+function resetUI() {
+    document.getElementById('previewPanel').style.display = 'none';
+    document.getElementById('progressPanel').style.display = 'none';
+    document.getElementById('resultsPanel').style.display = 'none';
+    document.getElementById('uploadPanel').style.display = '';
+    const vid = document.getElementById('previewVideo');
+    vid.pause();
+    vid.removeAttribute('src');
+    vid.load();
+}
+
+function setProgress(pct, text) {
+    document.getElementById('progressBar').style.width = pct + '%';
+    document.getElementById('progressText').textContent = text;
+}
+
+// --- Drag & Drop ---
+function setupDragDrop() {
+    const area = document.getElementById('uploadArea');
+    ['dragenter', 'dragover'].forEach(e =>
+        area.addEventListener(e, ev => { ev.preventDefault(); area.classList.add('dragover'); }));
+    ['dragleave', 'drop'].forEach(e =>
+        area.addEventListener(e, ev => { ev.preventDefault(); area.classList.remove('dragover'); }));
+    area.addEventListener('drop', ev => {
+        const file = ev.dataTransfer.files[0];
+        if (file && file.type.startsWith('video/')) loadVideoFile(file);
+    });
+}
+
+function setupFileInput() {
+    document.getElementById('fileInput').addEventListener('change', ev => {
+        const file = ev.target.files[0];
+        if (file) loadVideoFile(file);
+    });
+}
+
+function loadVideoFile(file) {
+    const url = URL.createObjectURL(file);
+    const vid = document.getElementById('previewVideo');
+    vid.src = url;
+    document.getElementById('uploadPanel').style.display = 'none';
+    document.getElementById('previewPanel').style.display = '';
+    document.getElementById('resultsPanel').style.display = 'none';
+    document.getElementById('progressPanel').style.display = 'none';
+}
+
+// --- Webcam ---
+async function startWebcam() {
+    try {
+        webcamStream = await navigator.mediaDevices.getUserMedia({
+            video: { width: 640, height: 480, facingMode: 'user' },
+        });
+        const vid = document.getElementById('webcamVideo');
+        vid.srcObject = webcamStream;
+        document.getElementById('btnStartCam').style.display = 'none';
+        document.getElementById('btnStopCam').style.display = '';
+        document.getElementById('btnRecord').disabled = false;
+    } catch (err) {
+        alert('Не удалось включить камеру: ' + err.message);
+    }
+}
+
+function stopWebcam() {
+    if (webcamStream) {
+        webcamStream.getTracks().forEach(t => t.stop());
+        webcamStream = null;
+    }
+    const vid = document.getElementById('webcamVideo');
+    vid.srcObject = null;
+    document.getElementById('btnStartCam').style.display = '';
+    document.getElementById('btnStopCam').style.display = 'none';
+    document.getElementById('btnRecord').disabled = true;
+    isRecording = false;
+}
+
+function toggleRecording() {
+    if (isRecording) return;
+    isRecording = true;
+    recordedFrames = [];
+    const btn = document.getElementById('btnRecord');
+    btn.textContent = 'Запись...';
+    btn.disabled = true;
+
+    const vid = document.getElementById('webcamVideo');
+    const canvas = document.createElement('canvas');
+    canvas.width = vid.videoWidth || 640;
+    canvas.height = vid.videoHeight || 480;
+    const ctx = canvas.getContext('2d');
+
+    // Record frames for 2 seconds at ~15fps
+    const fps = 15;
+    let count = 0;
+    const maxFrames = fps * 2;
+
+    const captureInterval = setInterval(async () => {
+        if (count >= maxFrames || !isRecording) {
+            clearInterval(captureInterval);
+            isRecording = false;
+            btn.textContent = 'Записать жест (2 сек)';
+            btn.disabled = false;
+            if (recordedFrames.length > 0) {
+                await runPipelineOnFrames(recordedFrames);
+            }
+            return;
+        }
+        ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
+        const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+
+        // Wrap in a promise to get MediaPipe result
+        const landmarks = await extractLandmarksFromCanvas(canvas);
+        if (landmarks) recordedFrames.push(landmarks);
+        count++;
+    }, 1000 / fps);
+}
+
+// --- Landmark Extraction ---
+function extractLandmarksFromCanvas(canvas) {
+    return new Promise((resolve) => {
+        mpHands.onResults((results) => {
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                const hand = results.multiHandLandmarks[0]; // first hand
+                const flat = [];
+                for (const lm of hand) {
+                    flat.push(lm.x, lm.y, lm.z);
+                }
+                resolve(flat);
+            } else {
+                resolve(null);
+            }
+        });
+        mpHands.send({ image: canvas });
+    });
+}
+
+async function extractLandmarksFromVideo(videoEl) {
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    const frames = [];
+
+    return new Promise((resolve, reject) => {
+        videoEl.currentTime = 0;
+        videoEl.muted = true;
+
+        const duration = videoEl.duration;
+        if (!duration || !isFinite(duration)) {
+            reject(new Error('Не удалось определить длительность видео'));
+            return;
+        }
+
+        // Sample up to 90 frames across the video duration
+        const maxFrames = 90;
+        const step = Math.max(duration / maxFrames, 1 / 30);
+        const times = [];
+        for (let t = 0; t < duration; t += step) times.push(t);
+        if (times.length === 0) times.push(0);
+
+        let idx = 0;
+        let handDetected = 0;
+
+        videoEl.onseeked = async () => {
+            canvas.width = videoEl.videoWidth;
+            canvas.height = videoEl.videoHeight;
+            ctx.drawImage(videoEl, 0, 0);
+
+            const lm = await extractLandmarksFromCanvas(canvas);
+            if (lm) {
+                frames.push(lm);
+                handDetected++;
+            } else {
+                // Push zeros if hand not detected
+                frames.push(new Array(N_FEATURES).fill(0));
+            }
+
+            const pct = Math.round(((idx + 1) / times.length) * 60);
+            setProgress(pct, `Извлечение landmarks: кадр ${idx + 1}/${times.length}`);
+
+            idx++;
+            if (idx < times.length) {
+                videoEl.currentTime = times[idx];
+            } else {
+                setProgress(60, `Landmarks: ${frames.length} кадров, рука обнаружена в ${handDetected}`);
+                resolve(frames);
+            }
+        };
+
+        videoEl.currentTime = times[0];
+    });
+}
+
+// --- Preprocessing ---
+function preprocessLandmarks(framesData) {
+    const nf = meta.n_features;
+    const sl = meta.seq_length;
+
+    // Pad/truncate each frame to n_features
+    const padded = framesData.map(f => {
+        if (f.length < nf) return [...f, ...new Array(nf - f.length).fill(0)];
+        if (f.length > nf) return f.slice(0, nf);
+        return [...f];
+    });
+
+    // Interpolate to seq_length
+    const nFrames = padded.length;
+    const result = new Float32Array(sl * nf);
+
+    if (nFrames === 1) {
+        // Repeat single frame
+        for (let t = 0; t < sl; t++)
+            for (let j = 0; j < nf; j++)
+                result[t * nf + j] = padded[0][j];
+    } else {
+        for (let j = 0; j < nf; j++) {
+            // Build column
+            const col = padded.map(f => f[j]);
+            for (let t = 0; t < sl; t++) {
+                const frac = t / (sl - 1) * (nFrames - 1);
+                const lo = Math.floor(frac);
+                const hi = Math.min(lo + 1, nFrames - 1);
+                const w = frac - lo;
+                result[t * nf + j] = col[lo] * (1 - w) + col[hi] * w;
+            }
+        }
+    }
+
+    // Z-score normalization
+    for (let t = 0; t < sl; t++) {
+        for (let j = 0; j < nf; j++) {
+            const idx = t * nf + j;
+            result[idx] = (result[idx] - meta.norm_mean[j]) / meta.norm_std[j];
+        }
+    }
+
+    return result;
+}
+
+// --- ONNX Inference ---
+async function runInference(inputData) {
+    const tensor = new ort.Tensor('float32', inputData, [1, meta.seq_length, meta.n_features]);
+    const inputName = onnxSession.inputNames[0];
+    const feeds = { [inputName]: tensor };
+    const output = await onnxSession.run(feeds);
+    const outputName = onnxSession.outputNames[0];
+    return output[outputName].data; // logits
+}
+
+function softmax(logits) {
+    const max = Math.max(...logits);
+    const exps = logits.map(v => Math.exp(v - max));
+    const sum = exps.reduce((a, b) => a + b, 0);
+    return exps.map(v => v / sum);
+}
+
+function topK(probs, k) {
+    const indexed = Array.from(probs).map((p, i) => ({ prob: p, idx: i }));
+    indexed.sort((a, b) => b.prob - a.prob);
+    return indexed.slice(0, k);
+}
+
+// --- Pipeline ---
+async function recognizeVideo() {
+    const videoEl = document.getElementById('previewVideo');
+    if (!videoEl.src && !videoEl.currentSrc) return;
+
+    document.getElementById('progressPanel').style.display = '';
+    document.getElementById('resultsPanel').style.display = 'none';
+    document.getElementById('btnRecognize').disabled = true;
+
+    try {
+        setProgress(5, 'Извлечение landmarks из видео...');
+        const frames = await extractLandmarksFromVideo(videoEl);
+
+        if (frames.length === 0) {
+            showResults([], 'Рука не обнаружена ни в одном кадре');
+            return;
+        }
+
+        setProgress(70, 'Препроцессинг...');
+        const input = preprocessLandmarks(frames);
+
+        setProgress(85, 'Классификация (ONNX)...');
+        const logits = await runInference(input);
+        const probs = softmax(Array.from(logits));
+        const top = topK(probs, TOP_K);
+
+        setProgress(100, 'Готово');
+        showResults(top);
+
+    } catch (err) {
+        setProgress(0, 'Ошибка: ' + err.message);
+        console.error(err);
+    } finally {
+        document.getElementById('btnRecognize').disabled = false;
+    }
+}
+
+async function runPipelineOnFrames(framesData) {
+    document.getElementById('progressPanel').style.display = '';
+    document.getElementById('resultsPanel').style.display = 'none';
+
+    try {
+        const validFrames = framesData.filter(f => f !== null);
+        if (validFrames.length === 0) {
+            showResults([], 'Рука не обнаружена');
+            return;
+        }
+
+        setProgress(50, `Получено ${validFrames.length} кадров с рукой`);
+        const input = preprocessLandmarks(validFrames);
+
+        setProgress(80, 'Классификация (ONNX)...');
+        const logits = await runInference(input);
+        const probs = softmax(Array.from(logits));
+        const top = topK(probs, TOP_K);
+
+        setProgress(100, 'Готово');
+        showResults(top);
+
+    } catch (err) {
+        setProgress(0, 'Ошибка: ' + err.message);
+        console.error(err);
+    }
+}
+
+// --- Display Results ---
+function showResults(topResults, errorMsg) {
+    const panel = document.getElementById('resultsPanel');
+    const container = document.getElementById('resultsContainer');
+    panel.style.display = '';
+
+    if (errorMsg || topResults.length === 0) {
+        container.innerHTML = `<p style="color:var(--text-dim);text-align:center;">${errorMsg || 'Нет результатов'}</p>`;
+        return;
+    }
+
+    let html = '';
+    topResults.forEach((r, i) => {
+        const label = meta.id2label[String(r.idx)] || `class_${r.idx}`;
+        const pct = (r.prob * 100).toFixed(1);
+        const rankClass = i === 0 ? 'top' : '';
+        html += `
+        <div class="result-card">
+            <div class="result-rank ${rankClass}">#${i + 1}</div>
+            <div class="result-info">
+                <div class="result-label">${escapeHtml(label)}</div>
+                <div class="result-bar-bg">
+                    <div class="result-bar-fill" style="width:${pct}%"></div>
+                </div>
+            </div>
+            <div class="result-confidence">${pct}%</div>
+        </div>`;
+    });
+
+    // Show best prediction prominently
+    const bestLabel = meta.id2label[String(topResults[0].idx)] || '';
+    const bestConf = (topResults[0].prob * 100).toFixed(1);
+    html += `
+    <div class="translated-text">
+        <h3>Распознанный жест</h3>
+        <p>${escapeHtml(bestLabel)} (${bestConf}%)</p>
+    </div>`;
+
+    container.innerHTML = html;
+
+    // Animate bars
+    requestAnimationFrame(() => {
+        container.querySelectorAll('.result-bar-fill').forEach(bar => {
+            bar.style.width = bar.style.width; // trigger reflow
+        });
+    });
+}
+
+function escapeHtml(str) {
+    const div = document.createElement('div');
+    div.textContent = str;
+    return div.innerHTML;
+}
