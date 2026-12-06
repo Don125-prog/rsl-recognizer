@@ -12,6 +12,9 @@ let isRecording = false;
 let recordedFrames = [];
 let recordTimer = null;
 
+// Resolver for MediaPipe callback — set once, resolved per-frame
+let mpResolve = null;
+
 const MODEL_PATH  = 'model/gesture_classifier.onnx';
 const META_PATH   = 'model/model_meta.json';
 const SEQ_LENGTH  = 64;
@@ -39,12 +42,14 @@ async function init() {
         for (let i = 0; i < meta.norm_std.length; i++) {
             if (meta.norm_std[i] < 1e-6) meta.norm_std[i] = 1.0;
         }
+        console.log('[RSL] Metadata loaded:', meta.n_features, 'features,', Object.keys(meta.id2label).length, 'classes');
 
         // 2. Load ONNX model
         showLoading('Загрузка ONNX модели (14 МБ)...');
         onnxSession = await ort.InferenceSession.create(MODEL_PATH, {
             executionProviders: ['wasm'],
         });
+        console.log('[RSL] ONNX session created, inputs:', onnxSession.inputNames, 'outputs:', onnxSession.outputNames);
 
         // 3. Init MediaPipe Hands
         showLoading('Инициализация MediaPipe Hands...');
@@ -59,13 +64,35 @@ async function init() {
             minTrackingConfidence: 0.5,
         });
 
+        // Set onResults ONCE — it resolves the current mpResolve promise
+        mpHands.onResults((results) => {
+            if (mpResolve) {
+                const resolve = mpResolve;
+                mpResolve = null;
+                if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                    const hand = results.multiHandLandmarks[0];
+                    const flat = [];
+                    for (const lm of hand) {
+                        flat.push(lm.x, lm.y, lm.z);
+                    }
+                    resolve(flat);
+                } else {
+                    resolve(null);
+                }
+            }
+        });
+
+        // Initialize MediaPipe — this loads the WASM/WebGL model
+        await mpHands.initialize();
+        console.log('[RSL] MediaPipe Hands initialized');
+
         hideLoading();
         setupDragDrop();
         setupFileInput();
     } catch (err) {
         document.getElementById('loadingText').textContent =
             'Ошибка загрузки: ' + err.message;
-        console.error(err);
+        console.error('[RSL] Init error:', err);
     }
 }
 
@@ -194,9 +221,7 @@ function toggleRecording() {
             return;
         }
         ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
-        const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
 
-        // Wrap in a promise to get MediaPipe result
         const landmarks = await extractLandmarksFromCanvas(canvas);
         if (landmarks) recordedFrames.push(landmarks);
         count++;
@@ -205,20 +230,13 @@ function toggleRecording() {
 
 // --- Landmark Extraction ---
 function extractLandmarksFromCanvas(canvas) {
-    return new Promise((resolve) => {
-        mpHands.onResults((results) => {
-            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
-                const hand = results.multiHandLandmarks[0]; // first hand
-                const flat = [];
-                for (const lm of hand) {
-                    flat.push(lm.x, lm.y, lm.z);
-                }
-                resolve(flat);
-            } else {
-                resolve(null);
-            }
+    return new Promise((resolve, reject) => {
+        mpResolve = resolve;
+        mpHands.send({ image: canvas }).catch((err) => {
+            console.warn('[RSL] MediaPipe send error:', err);
+            mpResolve = null;
+            resolve(null);
         });
-        mpHands.send({ image: canvas });
     });
 }
 
@@ -227,53 +245,74 @@ async function extractLandmarksFromVideo(videoEl) {
     const ctx = canvas.getContext('2d');
     const frames = [];
 
-    return new Promise((resolve, reject) => {
-        videoEl.currentTime = 0;
-        videoEl.muted = true;
+    // Ensure video metadata is loaded
+    if (videoEl.readyState < 1) {
+        await new Promise((resolve, reject) => {
+            videoEl.onloadedmetadata = resolve;
+            videoEl.onerror = () => reject(new Error('Ошибка загрузки видео'));
+        });
+    }
 
-        const duration = videoEl.duration;
-        if (!duration || !isFinite(duration)) {
-            reject(new Error('Не удалось определить длительность видео'));
-            return;
+    const duration = videoEl.duration;
+    console.log('[RSL] Video duration:', duration, 'readyState:', videoEl.readyState);
+
+    if (!duration || !isFinite(duration)) {
+        throw new Error('Не удалось определить длительность видео');
+    }
+
+    // Sample up to 90 frames across the video duration
+    const maxFrames = 90;
+    const step = Math.max(duration / maxFrames, 1 / 30);
+    const times = [];
+    for (let t = 0; t < duration; t += step) times.push(t);
+    if (times.length === 0) times.push(0);
+
+    console.log('[RSL] Will extract', times.length, 'frames, step:', step.toFixed(4), 's');
+
+    let handDetected = 0;
+
+    // Process frames sequentially by seeking
+    for (let idx = 0; idx < times.length; idx++) {
+        // Seek to the target time
+        await seekTo(videoEl, times[idx]);
+
+        // Draw to canvas
+        canvas.width = videoEl.videoWidth;
+        canvas.height = videoEl.videoHeight;
+        ctx.drawImage(videoEl, 0, 0);
+
+        // Extract landmarks via MediaPipe
+        const lm = await extractLandmarksFromCanvas(canvas);
+        if (lm) {
+            frames.push(lm);
+            handDetected++;
+        } else {
+            frames.push(new Array(N_FEATURES).fill(0));
         }
 
-        // Sample up to 90 frames across the video duration
-        const maxFrames = 90;
-        const step = Math.max(duration / maxFrames, 1 / 30);
-        const times = [];
-        for (let t = 0; t < duration; t += step) times.push(t);
-        if (times.length === 0) times.push(0);
+        const pct = Math.round(((idx + 1) / times.length) * 60);
+        setProgress(pct, `Извлечение landmarks: кадр ${idx + 1}/${times.length}`);
+    }
 
-        let idx = 0;
-        let handDetected = 0;
+    console.log('[RSL] Extraction done:', frames.length, 'frames, hand detected in', handDetected);
+    setProgress(60, `Landmarks: ${frames.length} кадров, рука обнаружена в ${handDetected}`);
+    return frames;
+}
 
-        videoEl.onseeked = async () => {
-            canvas.width = videoEl.videoWidth;
-            canvas.height = videoEl.videoHeight;
-            ctx.drawImage(videoEl, 0, 0);
-
-            const lm = await extractLandmarksFromCanvas(canvas);
-            if (lm) {
-                frames.push(lm);
-                handDetected++;
-            } else {
-                // Push zeros if hand not detected
-                frames.push(new Array(N_FEATURES).fill(0));
-            }
-
-            const pct = Math.round(((idx + 1) / times.length) * 60);
-            setProgress(pct, `Извлечение landmarks: кадр ${idx + 1}/${times.length}`);
-
-            idx++;
-            if (idx < times.length) {
-                videoEl.currentTime = times[idx];
-            } else {
-                setProgress(60, `Landmarks: ${frames.length} кадров, рука обнаружена в ${handDetected}`);
-                resolve(frames);
-            }
+// Helper: seek video to a specific time and wait for it
+function seekTo(videoEl, time) {
+    return new Promise((resolve) => {
+        // If already at this time (within tolerance), resolve immediately
+        if (Math.abs(videoEl.currentTime - time) < 0.01) {
+            resolve();
+            return;
+        }
+        const handler = () => {
+            videoEl.removeEventListener('seeked', handler);
+            resolve();
         };
-
-        videoEl.currentTime = times[0];
+        videoEl.addEventListener('seeked', handler);
+        videoEl.currentTime = time;
     });
 }
 
@@ -357,6 +396,9 @@ async function recognizeVideo() {
 
     try {
         setProgress(5, 'Извлечение landmarks из видео...');
+        videoEl.pause();
+        videoEl.muted = true;
+
         const frames = await extractLandmarksFromVideo(videoEl);
 
         if (frames.length === 0) {
@@ -377,7 +419,7 @@ async function recognizeVideo() {
 
     } catch (err) {
         setProgress(0, 'Ошибка: ' + err.message);
-        console.error(err);
+        console.error('[RSL] Pipeline error:', err);
     } finally {
         document.getElementById('btnRecognize').disabled = false;
     }
@@ -407,7 +449,7 @@ async function runPipelineOnFrames(framesData) {
 
     } catch (err) {
         setProgress(0, 'Ошибка: ' + err.message);
-        console.error(err);
+        console.error('[RSL] Pipeline error:', err);
     }
 }
 
