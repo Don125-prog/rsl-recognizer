@@ -411,3 +411,70 @@ footer a {
     from { opacity: 0; transform: translateX(-50%) translateY(8px); }
     to   { opacity: 1; transform: translateX(-50%) translateY(0); }
 }
+
+/* --- Sequence Button --- */
+.btn-sequence {
+    background: linear-gradient(135deg, #6b46c1, #553c9a);
+    color: #fff;
+    border: 1px solid #805ad5;
+}
+.btn-sequence:hover {
+    background: linear-gradient(135deg, #805ad5, #6b46c1);
+}
+.btn-sequence:disabled {
+    background: var(--surface-alt);
+    color: var(--text-dim);
+    border-color: var(--border);
+    cursor: not-allowed;
+}
+
+/* --- Sequence Timeline --- */
+.sequence-timeline {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    justify-content: center;
+    margin: 12px 0;
+}
+.sequence-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--surface-alt);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 12px;
+}
+.sequence-index {
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    background: var(--accent);
+    color: #fff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.75rem;
+    font-weight: 700;
+    flex-shrink: 0;
+}
+.sequence-info {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+.sequence-label {
+    font-weight: 600;
+    color: var(--text);
+    font-size: 0.95rem;
+}
+.sequence-conf {
+    font-size: 0.75rem;
+    color: var(--text-dim);
+}
+.sequence-arrow {
+    font-size: 1.3rem;
+    color: var(--text-dim);
+    margin-left: 4px;
+}

@@ -571,6 +571,241 @@ function topK(probs, k) {
     return indexed.slice(0, k);
 }
 
+
+/**
+ * Simple gloss-to-text conversion:
+ * - Single Cyrillic letters in sequence → concatenate into a word (fingerspelling)
+ * - Multi-char labels → keep as separate words  
+ * - 'no_event' → skip
+ */
+function glossToText(glosses) {
+    const SINGLE_LETTER = /^[А-ЯЁа-яё]$/;
+    const result = [];
+    let letterBuf = '';
+
+    for (const g of glosses) {
+        if (g === 'no_event') continue;
+
+        if (SINGLE_LETTER.test(g)) {
+            letterBuf += g;
+        } else {
+            if (letterBuf) {
+                result.push(letterBuf);
+                letterBuf = '';
+            }
+            // Capitalize first letter, lowercase the rest for readability
+            result.push(g.charAt(0).toUpperCase() + g.slice(1).toLowerCase());
+        }
+    }
+    if (letterBuf) result.push(letterBuf);
+
+    return result.join(' ') || 'Не удалось распознать';
+}
+
+// --- Sliding Window Sequence Recognition ---
+
+const WINDOW_SIZE = 30;   // frames per window (will be interpolated to SEQ_LENGTH=64)
+const WINDOW_STEP = 10;   // step in frames between windows
+const CONFIDENCE_THRESHOLD = 0.25; // minimum confidence to accept a gesture
+
+/**
+ * Run sliding window classification over an array of raw landmark frames.
+ * Each window of WINDOW_SIZE frames is preprocessed and classified independently.
+ * Returns array of { label, prob, startFrame, endFrame } for each window.
+ */
+async function slidingWindowClassify(allFrames, progressCallback) {
+    const windows = [];
+    const totalWindows = Math.max(1, Math.floor((allFrames.length - WINDOW_SIZE) / WINDOW_STEP) + 1);
+
+    for (let i = 0; i <= allFrames.length - WINDOW_SIZE; i += WINDOW_STEP) {
+        const windowFrames = allFrames.slice(i, i + WINDOW_SIZE);
+
+        // Check if window has enough hand detections (non-zero frames)
+        const handFrames = windowFrames.filter(f => f.some(v => v !== 0));
+        if (handFrames.length < WINDOW_SIZE * 0.3) {
+            // Less than 30% hand detection — skip this window
+            windows.push({
+                label: null, prob: 0, idx: -1,
+                startFrame: i, endFrame: i + WINDOW_SIZE - 1,
+            });
+            continue;
+        }
+
+        const input = preprocessLandmarks(windowFrames);
+        const logits = await runInference(input);
+        const probs = softmax(Array.from(logits));
+        const top1 = topK(probs, 1)[0];
+
+        const label = meta.id2label[String(top1.idx)] || `class_${top1.idx}`;
+        windows.push({
+            label: top1.prob >= CONFIDENCE_THRESHOLD ? label : null,
+            prob: top1.prob,
+            idx: top1.idx,
+            startFrame: i,
+            endFrame: i + WINDOW_SIZE - 1,
+        });
+
+        if (progressCallback) {
+            const windowIdx = Math.floor(i / WINDOW_STEP);
+            progressCallback(windowIdx + 1, totalWindows);
+        }
+    }
+
+    // If video is shorter than WINDOW_SIZE, classify the whole thing
+    if (allFrames.length > 0 && allFrames.length < WINDOW_SIZE) {
+        const input = preprocessLandmarks(allFrames);
+        const logits = await runInference(input);
+        const probs = softmax(Array.from(logits));
+        const top1 = topK(probs, 1)[0];
+        const label = meta.id2label[String(top1.idx)] || `class_${top1.idx}`;
+        windows.push({
+            label: top1.prob >= CONFIDENCE_THRESHOLD ? label : null,
+            prob: top1.prob, idx: top1.idx,
+            startFrame: 0, endFrame: allFrames.length - 1,
+        });
+    }
+
+    return windows;
+}
+
+/**
+ * CTC-like collapse: remove consecutive duplicates and nulls.
+ * Returns array of { label, prob, startFrame, endFrame } — merged spans.
+ */
+function collapseSequence(windows) {
+    const collapsed = [];
+    let current = null;
+
+    for (const w of windows) {
+        if (w.label === null) {
+            // Gap — flush current
+            if (current) { collapsed.push(current); current = null; }
+            continue;
+        }
+        if (current && current.label === w.label) {
+            // Same gesture — extend span, keep max probability
+            current.endFrame = w.endFrame;
+            current.prob = Math.max(current.prob, w.prob);
+        } else {
+            // New gesture
+            if (current) collapsed.push(current);
+            current = { ...w };
+        }
+    }
+    if (current) collapsed.push(current);
+
+    return collapsed;
+}
+
+/**
+ * Full sequence recognition pipeline for video.
+ */
+async function recognizeSequence() {
+    if (isProcessing) {
+        console.log('[RSL] Already processing, ignoring click');
+        return;
+    }
+    const videoEl = document.getElementById('previewVideo');
+    if (!videoEl.src && !videoEl.currentSrc) return;
+
+    stopSkeletonPlayback();
+    isProcessing = true;
+    document.getElementById('progressPanel').style.display = 'block';
+    document.getElementById('resultsPanel').style.display = 'none';
+    document.getElementById('btnRecognize').disabled = true;
+    document.getElementById('btnSequence').disabled = true;
+    const btnSkel = document.getElementById('btnSkeleton');
+    if (btnSkel) btnSkel.disabled = true;
+
+    try {
+        setProgress(5, 'Извлечение landmarks из видео...');
+        videoEl.pause();
+        videoEl.muted = true;
+
+        const frames = await extractLandmarksFromVideo(videoEl);
+        const validCount = frames.filter(f => f.some(v => v !== 0)).length;
+
+        if (validCount === 0) {
+            showSequenceResults([], 'Рука не обнаружена ни в одном кадре');
+            return;
+        }
+
+        console.log(`[RSL] Sequence mode: ${frames.length} total frames, ${validCount} with hand`);
+        setProgress(65, `Скользящее окно: ${frames.length} кадров...`);
+
+        const windows = await slidingWindowClassify(frames, (done, total) => {
+            const pct = 65 + Math.round((done / total) * 25);
+            setProgress(pct, `Классификация: окно ${done}/${total}`);
+        });
+
+        console.log('[RSL] Window results:', windows.filter(w => w.label).map(w =>
+            `${w.label} (${(w.prob*100).toFixed(1)}%) [f${w.startFrame}-${w.endFrame}]`
+        ));
+
+        const sequence = collapseSequence(windows);
+        console.log('[RSL] Collapsed sequence:', sequence.map(s => s.label));
+
+        setProgress(100, 'Готово');
+        showSequenceResults(sequence);
+
+    } catch (err) {
+        setProgress(0, 'Ошибка: ' + err.message);
+        console.error('[RSL] Sequence pipeline error:', err);
+    } finally {
+        isProcessing = false;
+        document.getElementById('btnRecognize').disabled = false;
+        document.getElementById('btnSequence').disabled = false;
+        if (btnSkel) btnSkel.disabled = false;
+    }
+}
+
+/**
+ * Display sequence recognition results — timeline of gestures.
+ */
+function showSequenceResults(sequence, errorMsg) {
+    const panel = document.getElementById('resultsPanel');
+    const container = document.getElementById('resultsContainer');
+    panel.style.display = 'block';
+
+    if (errorMsg || sequence.length === 0) {
+        container.innerHTML = `<p style="color:var(--text-dim);text-align:center;">${errorMsg || 'Жесты не распознаны'}</p>`;
+        return;
+    }
+
+    let html = '<h3 style="margin:0 0 12px;color:var(--text)">Последовательность жестов</h3>';
+
+    // Timeline visualization
+    html += '<div class="sequence-timeline">';
+    sequence.forEach((s, i) => {
+        const pct = (s.prob * 100).toFixed(1);
+        html += `
+        <div class="sequence-item">
+            <div class="sequence-index">${i + 1}</div>
+            <div class="sequence-info">
+                <div class="sequence-label">${escapeHtml(s.label)}</div>
+                <div class="sequence-conf">${pct}%</div>
+            </div>
+            <div class="sequence-arrow">${i < sequence.length - 1 ? '→' : ''}</div>
+        </div>`;
+    });
+    html += '</div>';
+
+    // Gloss string + simple gloss-to-text
+    const glossStr = sequence.map(s => s.label).join(' ');
+    const textStr = glossToText(sequence.map(s => s.label));
+    html += `
+    <div class="translated-text">
+        <h3>Глоссы</h3>
+        <p>${escapeHtml(glossStr)}</p>
+    </div>
+    <div class="translated-text">
+        <h3>Текст</h3>
+        <p>${escapeHtml(textStr)}</p>
+    </div>`;
+
+    container.innerHTML = html;
+}
+
 // --- Pipeline ---
 async function recognizeVideo() {
     if (isProcessing) {
@@ -585,6 +820,8 @@ async function recognizeVideo() {
     document.getElementById('progressPanel').style.display = 'block';
     document.getElementById('resultsPanel').style.display = 'none';
     document.getElementById('btnRecognize').disabled = true;
+    const btnSeq = document.getElementById('btnSequence');
+    if (btnSeq) btnSeq.disabled = true;
     const btnSkel = document.getElementById('btnSkeleton');
     if (btnSkel) btnSkel.disabled = true;
 
@@ -621,6 +858,7 @@ async function recognizeVideo() {
     } finally {
         isProcessing = false;
         document.getElementById('btnRecognize').disabled = false;
+        if (btnSeq) btnSeq.disabled = false;
         if (btnSkel) btnSkel.disabled = false;
     }
 }
