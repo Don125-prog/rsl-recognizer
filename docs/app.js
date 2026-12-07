@@ -11,12 +11,16 @@ let mpHands = null;
 let webcamStream = null;
 let isRecording = false;
 let recordedFrames = [];
+let recordedFrames2h = []; // 2-hand landmarks for annotation (126 features)
 let recordTimer = null;
 
 // Resolver for MediaPipe callback — set once, resolved per-frame
 let mpResolve = null;
 let isProcessing = false;
 let webcamSkeletonId = null; // requestAnimationFrame ID for live skeleton
+
+// --- Annotation dataset accumulator ---
+let annotationDataset = []; // array of { label, slovo, frames: [[63 floats], ...] }
 
 // Skeleton playback state
 let skeletonPlaying = false;
@@ -98,25 +102,44 @@ async function init() {
                 `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${file}`,
         });
         mpHands.setOptions({
-            maxNumHands: 1,
+            maxNumHands: 2,
             modelComplexity: 1,
             minDetectionConfidence: 0.5,
             minTrackingConfidence: 0.5,
         });
 
         // Set onResults ONCE — it resolves the current mpResolve promise
-        // Now returns BOTH flat array (for classifier) and landmarks (for drawing)
+        // Returns flat array (1 hand, for current classifier), landmarks for all hands (for drawing),
+        // and flat2hands (both hands concatenated, 126 floats — for annotation/future model)
         mpHands.onResults((results) => {
             if (mpResolve) {
                 const resolve = mpResolve;
                 mpResolve = null;
                 if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                    // First hand — for current classifier (63 features)
                     const hand = results.multiHandLandmarks[0];
                     const flat = [];
                     for (const lm of hand) {
                         flat.push(lm.x, lm.y, lm.z);
                     }
-                    resolve({ flat, landmarks: hand });
+
+                    // Both hands — for annotation (126 features: hand1 + hand2, zeros if missing)
+                    const flat2hands = new Array(126).fill(0);
+                    for (let h = 0; h < Math.min(results.multiHandLandmarks.length, 2); h++) {
+                        const hLandmarks = results.multiHandLandmarks[h];
+                        for (let j = 0; j < hLandmarks.length; j++) {
+                            flat2hands[h * 63 + j * 3 + 0] = hLandmarks[j].x;
+                            flat2hands[h * 63 + j * 3 + 1] = hLandmarks[j].y;
+                            flat2hands[h * 63 + j * 3 + 2] = hLandmarks[j].z;
+                        }
+                    }
+
+                    resolve({
+                        flat,
+                        flat2hands,
+                        landmarks: hand,
+                        allHandLandmarks: results.multiHandLandmarks,
+                    });
                 } else {
                     resolve(null);
                 }
@@ -274,8 +297,8 @@ function startLiveSkeleton() {
 
         try {
             const result = await extractLandmarksFromCanvas(tmpCanvas);
-            if (result && result.landmarks) {
-                drawHandSkeleton(overlayEl, result.landmarks, w, h);
+            if (result && result.allHandLandmarks) {
+                drawAllHandSkeletons(overlayEl, result.allHandLandmarks, w, h);
             } else {
                 const octx = overlayEl.getContext('2d');
                 overlayEl.width = w;
@@ -325,6 +348,7 @@ function recordWebcam(durationSec, mode) {
     if (isRecording) return;
     isRecording = true;
     recordedFrames = [];
+    recordedFrames2h = [];
 
     const btnGesture = document.getElementById('btnRecord');
     const btnPhrase = document.getElementById('btnRecordPhrase');
@@ -363,6 +387,10 @@ function recordWebcam(durationSec, mode) {
             btnGesture.disabled = false;
             btnPhrase.disabled = false;
 
+            // Enable annotation button after recording
+            const btnAnnotate = document.getElementById('btnExportWebcam');
+            if (btnAnnotate && recordedFrames.length > 0) btnAnnotate.disabled = false;
+
             if (recordedFrames.length > 0) {
                 if (mode === 'phrase') {
                     await runPhraseOnFrames(recordedFrames);
@@ -377,10 +405,13 @@ function recordWebcam(durationSec, mode) {
         const result = await extractLandmarksFromCanvas(canvas);
         if (result) {
             recordedFrames.push(result.flat);
-            // Draw live skeleton overlay
+            // Also store 2-hand data for annotation
+            if (!recordedFrames2h) recordedFrames2h = [];
+            recordedFrames2h.push(result.flat2hands);
+            // Draw live skeleton overlay (both hands)
             const overlayEl = document.getElementById('webcamOverlay');
             if (overlayEl) {
-                drawHandSkeleton(overlayEl, result.landmarks, vid.videoWidth || 640, vid.videoHeight || 480);
+                drawAllHandSkeletons(overlayEl, result.allHandLandmarks, vid.videoWidth || 640, vid.videoHeight || 480);
             }
         } else {
             // Clear skeleton when no hand detected
@@ -462,45 +493,65 @@ async function runPhraseOnFrames(framesData) {
  * @param {number} videoWidth - actual video pixel width
  * @param {number} videoHeight - actual video pixel height
  */
-function drawHandSkeleton(overlayCanvas, landmarks, videoWidth, videoHeight) {
-    const ctx = overlayCanvas.getContext('2d');
-
-    // Match canvas resolution to video so coordinates line up
-    overlayCanvas.width = videoWidth;
-    overlayCanvas.height = videoHeight;
-    ctx.clearRect(0, 0, videoWidth, videoHeight);
-
+/**
+ * Draw skeleton for one hand on the overlay canvas (does NOT clear canvas).
+ */
+function drawOneHand(ctx, landmarks, videoWidth, videoHeight, handIndex) {
     if (!landmarks || landmarks.length < 21) return;
 
-    // Convert normalized coords to pixel coords
     const pts = landmarks.map(lm => ({
         x: lm.x * videoWidth,
         y: lm.y * videoHeight,
     }));
 
-    // Draw connections (lines between landmarks)
+    // Different tint for second hand
+    const secondHandTint = handIndex > 0;
+
     ctx.lineWidth = 3;
     for (const [i0, i1] of HAND_CONNECTIONS) {
-        ctx.strokeStyle = getConnectionColor(i0, i1);
+        ctx.strokeStyle = secondHandTint ? '#66BBFF' : getConnectionColor(i0, i1);
         ctx.beginPath();
         ctx.moveTo(pts[i0].x, pts[i0].y);
         ctx.lineTo(pts[i1].x, pts[i1].y);
         ctx.stroke();
     }
 
-    // Draw landmark dots
     for (let i = 0; i < pts.length; i++) {
-        // Bigger dots for wrist (0) and fingertips (4,8,12,16,20)
         const isTip = (i === 0 || i === 4 || i === 8 || i === 12 || i === 16 || i === 20);
         const radius = isTip ? 6 : 4;
 
-        ctx.fillStyle = '#FFFFFF';
+        ctx.fillStyle = secondHandTint ? '#CCECFF' : '#FFFFFF';
         ctx.strokeStyle = '#000000';
         ctx.lineWidth = 1.5;
         ctx.beginPath();
         ctx.arc(pts[i].x, pts[i].y, radius, 0, 2 * Math.PI);
         ctx.fill();
         ctx.stroke();
+    }
+}
+
+/**
+ * Draw skeleton for one hand (backward-compatible wrapper).
+ */
+function drawHandSkeleton(overlayCanvas, landmarks, videoWidth, videoHeight) {
+    overlayCanvas.width = videoWidth;
+    overlayCanvas.height = videoHeight;
+    const ctx = overlayCanvas.getContext('2d');
+    ctx.clearRect(0, 0, videoWidth, videoHeight);
+    drawOneHand(ctx, landmarks, videoWidth, videoHeight, 0);
+}
+
+/**
+ * Draw skeletons for all detected hands on the overlay canvas.
+ */
+function drawAllHandSkeletons(overlayCanvas, allHandLandmarks, videoWidth, videoHeight) {
+    overlayCanvas.width = videoWidth;
+    overlayCanvas.height = videoHeight;
+    const ctx = overlayCanvas.getContext('2d');
+    ctx.clearRect(0, 0, videoWidth, videoHeight);
+    if (!allHandLandmarks) return;
+    for (let h = 0; h < allHandLandmarks.length; h++) {
+        drawOneHand(ctx, allHandLandmarks[h], videoWidth, videoHeight, h);
     }
 }
 
@@ -559,8 +610,8 @@ async function toggleSkeletonPlayback() {
         tmpCtx.drawImage(videoEl, 0, 0);
 
         const result = await extractLandmarksFromCanvas(tmpCanvas);
-        if (result && result.landmarks) {
-            drawHandSkeleton(overlay, result.landmarks, videoEl.videoWidth, videoEl.videoHeight);
+        if (result && result.allHandLandmarks) {
+            drawAllHandSkeletons(overlay, result.allHandLandmarks, videoEl.videoWidth, videoEl.videoHeight);
         } else {
             clearOverlay();
         }
@@ -647,8 +698,8 @@ async function extractLandmarksFromVideo(videoEl) {
         if (result) {
             frames.push(result.flat);
             handDetected++;
-            // Draw skeleton on overlay during extraction — user sees it
-            drawHandSkeleton(overlay, result.landmarks, videoEl.videoWidth, videoEl.videoHeight);
+            // Draw skeleton on overlay during extraction — user sees it (both hands)
+            drawAllHandSkeletons(overlay, result.allHandLandmarks, videoEl.videoWidth, videoEl.videoHeight);
         } else {
             frames.push(new Array(N_FEATURES).fill(0));
             clearOverlay();
@@ -1344,4 +1395,199 @@ function escapeHtml(str) {
     const div = document.createElement('div');
     div.textContent = str;
     return div.innerHTML;
+}
+
+// ===================================================================
+// Annotation / Landmark Export
+// ===================================================================
+
+/**
+ * Build sorted list of VOGinfo classes for the annotation picker.
+ */
+function getAnnotationClassList() {
+    const list = [];
+    for (const [id, info] of Object.entries(VOGINFO_CLASSES)) {
+        if (info.display === 'no_event') continue;
+        list.push({ id: Number(id), slovo: info.slovo, display: info.display });
+    }
+    list.sort((a, b) => a.display.localeCompare(b.display, 'ru'));
+    return list;
+}
+
+/**
+ * Show annotation modal — user picks a class label, then landmarks are saved.
+ * @param {Array} framesData - array of flat landmark arrays (63 floats each), nulls for missing frames
+ */
+function showAnnotationModal(framesData, nFeatures) {
+    nFeatures = nFeatures || N_FEATURES; // default 63
+    // Remove null frames (no hand detected)
+    const validFrames = framesData.filter(f => f !== null);
+    if (validFrames.length === 0) {
+        alert('Нет кадров с обнаруженной рукой');
+        return;
+    }
+
+    // Create modal
+    let modal = document.getElementById('annotationModal');
+    if (!modal) {
+        modal = document.createElement('div');
+        modal.id = 'annotationModal';
+        modal.className = 'annotation-modal-overlay';
+        document.body.appendChild(modal);
+    }
+
+    const classes = getAnnotationClassList();
+    let optionsHtml = classes.map(c =>
+        `<option value="${c.id}">${escapeHtml(c.display)}${c.display !== c.slovo ? ' (' + escapeHtml(c.slovo) + ')' : ''}</option>`
+    ).join('');
+
+    modal.innerHTML = `
+    <div class="annotation-modal">
+        <h3>Разметка жеста</h3>
+        <p>${validFrames.length} кадров с landmarks</p>
+        <div style="margin:12px 0">
+            <label for="annotClassSelect" style="display:block;margin-bottom:4px;font-weight:600">Класс жеста:</label>
+            <input type="text" id="annotClassFilter" placeholder="Поиск класса..." style="width:100%;padding:8px;margin-bottom:6px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--text)">
+            <select id="annotClassSelect" size="10" style="width:100%;padding:4px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--text)">
+                ${optionsHtml}
+            </select>
+        </div>
+        <div style="display:flex;gap:8px;justify-content:flex-end">
+            <button class="btn" onclick="closeAnnotationModal()">Отмена</button>
+            <button class="btn btn-primary" onclick="saveAnnotation()">Сохранить</button>
+        </div>
+    </div>`;
+
+    modal.style.display = 'flex';
+    modal._framesData = validFrames;
+    modal._nFeatures = nFeatures;
+
+    // Wire up search filter
+    const filterInput = document.getElementById('annotClassFilter');
+    const select = document.getElementById('annotClassSelect');
+    filterInput.oninput = () => {
+        const q = filterInput.value.toLowerCase();
+        select.innerHTML = classes
+            .filter(c => c.display.toLowerCase().includes(q) || c.slovo.toLowerCase().includes(q))
+            .map(c => `<option value="${c.id}">${escapeHtml(c.display)}${c.display !== c.slovo ? ' (' + escapeHtml(c.slovo) + ')' : ''}</option>`)
+            .join('');
+    };
+    filterInput.focus();
+}
+
+function closeAnnotationModal() {
+    const modal = document.getElementById('annotationModal');
+    if (modal) modal.style.display = 'none';
+}
+
+function saveAnnotation() {
+    const modal = document.getElementById('annotationModal');
+    const select = document.getElementById('annotClassSelect');
+    if (!select.value) {
+        alert('Выберите класс жеста');
+        return;
+    }
+
+    const classId = Number(select.value);
+    const info = VOGINFO_CLASSES[classId];
+    const frames = modal._framesData;
+
+    annotationDataset.push({
+        label: info.display,
+        slovo: info.slovo,
+        classId: classId,
+        frames: frames,
+        nFeatures: modal._nFeatures || N_FEATURES,
+        numFrames: frames.length,
+        timestamp: new Date().toISOString(),
+    });
+
+    closeAnnotationModal();
+    updateAnnotationBadge();
+
+    // Show dataset panel
+    const dp = document.getElementById('datasetPanel');
+    if (dp) dp.style.display = 'block';
+    console.log(`[RSL] Annotation saved: "${info.display}" (${frames.length} frames). Total samples: ${annotationDataset.length}`);
+}
+
+function updateAnnotationBadge() {
+    const badges = document.querySelectorAll('.annotation-count');
+    badges.forEach(b => {
+        b.textContent = annotationDataset.length;
+        b.style.display = annotationDataset.length > 0 ? 'inline-flex' : 'none';
+    });
+    const infoEl = document.getElementById('datasetInfo');
+    if (infoEl) infoEl.textContent = `Размечено: ${annotationDataset.length} образцов`;
+    // Enable/disable download button
+    const dlBtn = document.getElementById('btnDownloadDataset');
+    if (dlBtn) dlBtn.disabled = annotationDataset.length === 0;
+}
+
+/**
+ * Export landmarks from current loaded video (Video tab).
+ */
+async function exportVideoLandmarks() {
+    const videoEl = document.getElementById('previewVideo');
+    if (!videoEl.src && !videoEl.currentSrc) {
+        alert('Сначала загрузите видео');
+        return;
+    }
+
+    const btn = document.getElementById('btnExportLandmarks');
+    if (btn) btn.disabled = true;
+
+    try {
+        document.getElementById('progressPanel').style.display = 'block';
+        setProgress(5, 'Извлечение landmarks для разметки...');
+        videoEl.pause();
+        videoEl.muted = true;
+
+        const frames = await extractLandmarksFromVideo(videoEl);
+        setProgress(100, 'Готово');
+
+        showAnnotationModal(frames);
+    } catch (err) {
+        alert('Ошибка: ' + err.message);
+    } finally {
+        if (btn) btn.disabled = false;
+    }
+}
+
+/**
+ * Export landmarks from last webcam recording (uses 2-hand data for annotation).
+ */
+function exportWebcamLandmarks() {
+    if (recordedFrames.length === 0) {
+        alert('Сначала запишите жест с камеры');
+        return;
+    }
+    // Use 2-hand data if available, fallback to 1-hand
+    const data = recordedFrames2h.length > 0 ? [...recordedFrames2h] : [...recordedFrames];
+    showAnnotationModal(data, recordedFrames2h.length > 0 ? 126 : 63);
+}
+
+/**
+ * Download accumulated dataset as JSON.
+ */
+function downloadDataset() {
+    if (annotationDataset.length === 0) {
+        alert('Датасет пуст');
+        return;
+    }
+
+    const data = {
+        format: 'rsl-landmarks-v1',
+        n_features: N_FEATURES,
+        created: new Date().toISOString(),
+        samples: annotationDataset,
+    };
+
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `rsl_landmarks_${annotationDataset.length}samples_${new Date().toISOString().slice(0,10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
 }

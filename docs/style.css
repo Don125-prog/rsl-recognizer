@@ -479,74 +479,64 @@ footer a {
     margin-left: 4px;
 }
 
-/* Top-5 per window grid */
-.windows-top5-container {
-    display: flex;
-    gap: 8px;
-    overflow-x: auto;
-    padding: 8px 0;
+/* --- Annotation button --- */
+.btn-annotation {
+    background: #2d7d46;
+    color: #fff;
 }
-.window-top5-col {
-    min-width: 160px;
-    max-width: 200px;
-    background: var(--bg-card);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 8px;
-    flex-shrink: 0;
+.btn-annotation:hover:not(:disabled) {
+    background: #35944f;
 }
-.window-top5-col.window-inactive {
-    opacity: 0.5;
-}
-.window-top5-header {
-    font-size: 0.75rem;
-    font-weight: 700;
-    color: var(--text-dim);
-    margin-bottom: 6px;
-    text-align: center;
-}
-.window-top5-row {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    margin-bottom: 3px;
-    font-size: 0.78rem;
-}
-.window-top5-row.top5-winner {
-    font-weight: 700;
-}
-.top5-label {
-    min-width: 55px;
-    max-width: 70px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    color: var(--text);
-}
-.top5-bar-bg {
-    flex: 1;
-    height: 6px;
-    background: var(--border);
-    border-radius: 3px;
-    overflow: hidden;
-}
-.top5-bar {
-    height: 100%;
-    background: var(--accent);
-    border-radius: 3px;
-    transition: width 0.2s;
-}
-.top5-pct {
-    min-width: 36px;
-    text-align: right;
-    color: var(--text-dim);
-    font-size: 0.72rem;
+.btn-annotation:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
 }
 
-/* Live skeleton overlay on webcam */
-#webcamOverlay {
-    position: absolute;
-    top: 0;
-    left: 0;
-    pointer-events: none;
+/* --- Annotation Modal --- */
+.annotation-modal-overlay {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(0,0,0,0.65);
+    z-index: 2000;
+    justify-content: center;
+    align-items: center;
+}
+.annotation-modal {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 24px;
+    width: 420px;
+    max-width: 90vw;
+    max-height: 80vh;
+    overflow-y: auto;
+}
+.annotation-modal h3 {
+    margin-bottom: 8px;
+    font-size: 1.1rem;
+}
+.annotation-modal select {
+    font-size: 0.85rem;
+}
+.annotation-modal select option:checked {
+    background: var(--accent);
+    color: #fff;
+}
+
+/* --- Annotation count badge --- */
+.annotation-count {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 22px;
+    height: 22px;
+    padding: 0 6px;
+    border-radius: 11px;
+    background: var(--accent);
+    color: #fff;
+    font-size: 0.75rem;
+    font-weight: 600;
+    margin-left: 8px;
+    vertical-align: middle;
 }

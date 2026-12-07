@@ -58,6 +58,9 @@
             <button class="btn btn-sequence" id="btnRecordPhrase" onclick="toggleRecordingPhrase()" disabled>
                 Фраза (5 сек)
             </button>
+            <button class="btn btn-annotation" id="btnExportWebcam" onclick="exportWebcamLandmarks()" disabled>
+                Разметить
+            </button>
             <button class="btn btn-secondary" id="btnStopCam" onclick="stopWebcam()" style="display:none;">
                 Выключить
             </button>
@@ -81,6 +84,9 @@
             <button class="btn btn-sequence" id="btnSequence" onclick="recognizeSequence()">
                 Последовательность
             </button>
+            <button class="btn btn-annotation" id="btnExportLandmarks" onclick="exportVideoLandmarks()">
+                Разметить
+            </button>
             <button class="btn btn-secondary" onclick="resetUI()">
                 Загрузить другое
             </button>
@@ -100,6 +106,17 @@
     <div class="panel results-section" id="resultsPanel">
         <h2><span class="icon">&#9989;</span> Результат</h2>
         <div id="resultsContainer"></div>
+    </div>
+
+    <!-- Annotation Dataset Panel -->
+    <div class="panel" id="datasetPanel" style="display:none;">
+        <h2><span class="icon">&#128194;</span> Датасет разметки <span class="annotation-count" style="display:none">0</span></h2>
+        <p id="datasetInfo">Размечено: 0 образцов</p>
+        <div style="display:flex;gap:10px;margin-top:8px;">
+            <button class="btn btn-primary" id="btnDownloadDataset" onclick="downloadDataset()" disabled>
+                Скачать JSON
+            </button>
+        </div>
     </div>
 
     <footer>
