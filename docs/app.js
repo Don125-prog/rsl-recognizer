@@ -619,7 +619,7 @@ function glossToText(glosses) {
 
 const WINDOW_SIZE = 30;   // frames per window (will be interpolated to SEQ_LENGTH=64)
 const WINDOW_STEP = 10;   // step in frames between windows
-const CONFIDENCE_THRESHOLD = 0.05; // minimum confidence to accept a gesture
+const CONFIDENCE_THRESHOLD = 0.10; // minimum confidence to accept a gesture
 
 /**
  * Run sliding window classification over an array of raw landmark frames.
@@ -627,9 +627,7 @@ const CONFIDENCE_THRESHOLD = 0.05; // minimum confidence to accept a gesture
  * Returns array of { label, prob, startFrame, endFrame } for each window.
  */
 async function slidingWindowClassify(allFrames, progressCallback) {
-    console.log(`[RSL] slidingWindowClassify called: ${allFrames.length} frames, WINDOW_SIZE=${WINDOW_SIZE}, WINDOW_STEP=${WINDOW_STEP}`);
-    console.log(`[RSL] First frame type: ${typeof allFrames[0]}, isArray: ${Array.isArray(allFrames[0])}, length: ${allFrames[0] ? allFrames[0].length : 'N/A'}`);
-    console.log(`[RSL] Loop condition: i <= ${allFrames.length - WINDOW_SIZE}, will produce ${Math.floor((allFrames.length - WINDOW_SIZE) / WINDOW_STEP) + 1} windows`);
+    console.log(`[RSL] Sliding window: ${allFrames.length} frames, window=${WINDOW_SIZE}, step=${WINDOW_STEP}`);
     const windows = [];
     const totalWindows = Math.max(1, Math.floor((allFrames.length - WINDOW_SIZE) / WINDOW_STEP) + 1);
 
@@ -653,7 +651,7 @@ async function slidingWindowClassify(allFrames, progressCallback) {
         const top1 = topK(probs, 1)[0];
 
         const label = meta.id2label[String(top1.idx)] || `class_${top1.idx}`;
-        console.log(`[RSL] Window ${i}-${i+WINDOW_SIZE}: ${label} (${(top1.prob*100).toFixed(1)}%) ${top1.prob >= CONFIDENCE_THRESHOLD ? 'ACCEPT' : 'REJECT (<threshold)'}`);
+        console.log(`[RSL] Window ${i}-${i+WINDOW_SIZE}: ${label} ${(top1.prob*100).toFixed(1)}% ${top1.prob >= CONFIDENCE_THRESHOLD ? '✓' : '✗'}`);
         windows.push({
             label: top1.prob >= CONFIDENCE_THRESHOLD ? label : null,
             prob: top1.prob,
@@ -675,7 +673,7 @@ async function slidingWindowClassify(allFrames, progressCallback) {
         const probs = softmax(Array.from(logits));
         const top1 = topK(probs, 1)[0];
         const label = meta.id2label[String(top1.idx)] || `class_${top1.idx}`;
-        console.log(`[RSL] Window ${i}-${i+WINDOW_SIZE}: ${label} (${(top1.prob*100).toFixed(1)}%) ${top1.prob >= CONFIDENCE_THRESHOLD ? 'ACCEPT' : 'REJECT (<threshold)'}`);
+        console.log(`[RSL] Window ${i}-${i+WINDOW_SIZE}: ${label} ${(top1.prob*100).toFixed(1)}% ${top1.prob >= CONFIDENCE_THRESHOLD ? '✓' : '✗'}`);
         windows.push({
             label: top1.prob >= CONFIDENCE_THRESHOLD ? label : null,
             prob: top1.prob, idx: top1.idx,
