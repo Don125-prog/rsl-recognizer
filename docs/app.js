@@ -150,8 +150,8 @@ function switchMode(mode) {
     document.querySelectorAll('.mode-tab').forEach(t => t.classList.remove('active'));
     document.querySelector(`.mode-tab[data-mode="${mode}"]`).classList.add('active');
 
-    document.getElementById('uploadPanel').style.display = mode === 'upload' ? '' : 'none';
-    document.getElementById('webcamPanel').style.display = mode === 'webcam' ? '' : 'none';
+    document.getElementById('uploadPanel').style.display = mode === 'upload' ? 'block' : 'none';
+    document.getElementById('webcamPanel').style.display = mode === 'webcam' ? 'block' : 'none';
     if (mode === 'upload') stopWebcam();
 }
 
@@ -159,7 +159,7 @@ function resetUI() {
     document.getElementById('previewPanel').style.display = 'none';
     document.getElementById('progressPanel').style.display = 'none';
     document.getElementById('resultsPanel').style.display = 'none';
-    document.getElementById('uploadPanel').style.display = '';
+    document.getElementById('uploadPanel').style.display = 'block';
     stopSkeletonPlayback();
     const vid = document.getElementById('previewVideo');
     vid.pause();
@@ -632,10 +632,13 @@ async function runPipelineOnFrames(framesData) {
     try {
         const validFrames = framesData.filter(f => f !== null);
         if (validFrames.length === 0) {
+            console.log('[RSL] No hand detected in any frame');
             showResults([], 'Рука не обнаружена');
+            showWebcamResult(null);
             return;
         }
 
+        console.log(`[RSL] Captured ${validFrames.length} frames with hand landmarks`);
         setProgress(50, `Получено ${validFrames.length} кадров с рукой`);
         const input = preprocessLandmarks(validFrames);
 
@@ -644,13 +647,43 @@ async function runPipelineOnFrames(framesData) {
         const probs = softmax(Array.from(logits));
         const top = topK(probs, TOP_K);
 
+        // Log to console
+        top.forEach((r, i) => {
+            const label = meta.id2label[String(r.idx)] || `class_${r.idx}`;
+            console.log(`[RSL] #${i+1}: ${label} (${(r.prob*100).toFixed(1)}%)`);
+        });
+
         setProgress(100, 'Готово');
         showResults(top);
+        showWebcamResult(top);
 
     } catch (err) {
         setProgress(0, 'Ошибка: ' + err.message);
         console.error('[RSL] Pipeline error:', err);
+        showWebcamResult(null);
     }
+}
+
+function showWebcamResult(topResults) {
+    const overlay = document.getElementById('webcamResultOverlay');
+    if (!overlay) return;
+
+    if (!topResults || topResults.length === 0) {
+        overlay.classList.remove('visible');
+        overlay.textContent = '';
+        return;
+    }
+
+    const bestLabel = meta.id2label[String(topResults[0].idx)] || '';
+    const bestConf = (topResults[0].prob * 100).toFixed(1);
+    overlay.textContent = `${bestLabel} — ${bestConf}%`;
+    overlay.classList.add('visible');
+
+    // Auto-hide after 5 seconds
+    clearTimeout(overlay._hideTimer);
+    overlay._hideTimer = setTimeout(() => {
+        overlay.classList.remove('visible');
+    }, 5000);
 }
 
 // --- Display Results ---

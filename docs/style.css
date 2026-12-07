@@ -382,3 +382,32 @@ footer a {
     .upload-area { padding: 24px; }
     .result-card { flex-wrap: wrap; }
 }
+
+/* --- Webcam Result Overlay --- */
+.webcam-result-overlay {
+    position: absolute;
+    bottom: 12px;
+    left: 50%;
+    transform: translateX(-50%);
+    background: rgba(0, 0, 0, 0.75);
+    color: #fff;
+    padding: 8px 20px;
+    border-radius: 8px;
+    font-size: 1.2rem;
+    font-weight: 600;
+    text-align: center;
+    z-index: 20;
+    pointer-events: none;
+    display: none;
+    max-width: 90%;
+    backdrop-filter: blur(4px);
+    border: 1px solid rgba(255,255,255,0.15);
+}
+.webcam-result-overlay.visible {
+    display: block;
+    animation: fadeInUp 0.3s ease-out;
+}
+@keyframes fadeInUp {
+    from { opacity: 0; transform: translateX(-50%) translateY(8px); }
+    to   { opacity: 1; transform: translateX(-50%) translateY(0); }
+}
