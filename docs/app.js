@@ -615,11 +615,140 @@ function glossToText(glosses) {
     return result.join(' ') || 'Не удалось распознать';
 }
 
+// --- VOGinfo Class Filter ---
+// Only these 86 classes (52 gestures + 33 dactyl letters + no_event) are considered.
+// Restricting from 1000 to 86 classes dramatically improves precision.
+const VOGINFO_CLASSES = {
+    3: { slovo: "no_event", display: "no_event" },
+    4: { slovo: "Ё", display: "Ё" },
+    5: { slovo: "А", display: "А" },
+    6: { slovo: "Б", display: "Б" },
+    8: { slovo: "В", display: "В" },
+    12: { slovo: "Г", display: "Г" },
+    13: { slovo: "Д", display: "Д" },
+    16: { slovo: "Е", display: "Е" },
+    17: { slovo: "Ж", display: "Ж" },
+    19: { slovo: "З", display: "З" },
+    22: { slovo: "И", display: "И" },
+    23: { slovo: "Й", display: "Й" },
+    24: { slovo: "К", display: "К" },
+    27: { slovo: "Л", display: "Л" },
+    30: { slovo: "М", display: "М" },
+    31: { slovo: "Н", display: "Н" },
+    32: { slovo: "О", display: "О" },
+    34: { slovo: "П", display: "П" },
+    44: { slovo: "Р", display: "Р" },
+    48: { slovo: "С", display: "С" },
+    54: { slovo: "Т", display: "Т" },
+    55: { slovo: "У", display: "У" },
+    56: { slovo: "Ф", display: "Ф" },
+    58: { slovo: "Х", display: "Х" },
+    59: { slovo: "Ц", display: "Ц" },
+    61: { slovo: "Ч", display: "Ч" },
+    64: { slovo: "Ш", display: "Ш" },
+    65: { slovo: "Щ", display: "Щ" },
+    66: { slovo: "Ъ", display: "Ъ" },
+    67: { slovo: "Ы", display: "Ы" },
+    68: { slovo: "Ь", display: "Ь" },
+    69: { slovo: "Э", display: "Э" },
+    70: { slovo: "Ю", display: "Ю" },
+    71: { slovo: "Я", display: "Я" },
+    123: { slovo: "быстро", display: "быстро" },
+    154: { slovo: "вечер", display: "вечер" },
+    165: { slovo: "вкусный", display: "вкусный" },
+    212: { slovo: "вчера", display: "вчера" },
+    226: { slovo: "говорить", display: "говорить" },
+    227: { slovo: "год", display: "год" },
+    236: { slovo: "город", display: "город" },
+    243: { slovo: "да", display: "да" },
+    260: { slovo: "делать", display: "делать" },
+    264: { slovo: "день", display: "день" },
+    281: { slovo: "добрый", display: "добрый" },
+    299: { slovo: "друг", display: "друг" },
+    309: { slovo: "есть", display: "есть" },
+    320: { slovo: "жаркий", display: "жарко" },
+    326: { slovo: "жена", display: "жена" },
+    329: { slovo: "женщина", display: "женщина" },
+    342: { slovo: "завтра", display: "завтра" },
+    367: { slovo: "знать", display: "знать" },
+    413: { slovo: "когда", display: "когда" },
+    427: { slovo: "кошка", display: "кошка" },
+    428: { slovo: "красивый", display: "красивый" },
+    440: { slovo: "кто?", display: "кто" },
+    468: { slovo: "любить", display: "любить" },
+    474: { slovo: "магазин", display: "магазин" },
+    488: { slovo: "месяц", display: "месяц" },
+    498: { slovo: "много", display: "много" },
+    506: { slovo: "муж", display: "муж" },
+    509: { slovo: "мужчина", display: "мужчина" },
+    552: { slovo: "неделя", display: "неделя" },
+    585: { slovo: "ночь", display: "ночь" },
+    624: { slovo: "опасный", display: "опасно" },
+    643: { slovo: "ответить", display: "отвечать" },
+    673: { slovo: "переводить", display: "переводить" },
+    681: { slovo: "писать", display: "писать" },
+    715: { slovo: "помочь", display: "помогать" },
+    718: { slovo: "понять", display: "понимать" },
+    729: { slovo: "почему", display: "почему" },
+    776: { slovo: "работать", display: "работа" },
+    830: { slovo: "сегодня", display: "сегодня" },
+    861: { slovo: "слышать", display: "слышащий" },
+    869: { slovo: "собака", display: "собака" },
+    882: { slovo: "спокойный", display: "спокойный" },
+    884: { slovo: "спросить", display: "спрашивать" },
+    940: { slovo: "ты", display: "ты" },
+    954: { slovo: "утро", display: "утро" },
+    957: { slovo: "холодный", display: "холодно" },
+    959: { slovo: "хорошо", display: "хорошо" },
+    960: { slovo: "хотеть", display: "хотеть" },
+    971: { slovo: "человек", display: "человек" },
+    982: { slovo: "что", display: "что" },
+    990: { slovo: "школа", display: "школа" },
+    997: { slovo: "я", display: "я" },
+};
+
+// Pre-compute set of valid class indices for fast lookup
+const VOGINFO_IDS = new Set(Object.keys(VOGINFO_CLASSES).map(Number));
+
+/**
+ * Filter softmax probabilities to only VOGINFO classes, renormalize, return top-K.
+ * This is the key improvement: instead of picking from 1000 classes,
+ * we redistribute probability mass among ~86 target classes.
+ */
+function topKFiltered(probs, k) {
+    // Extract only VOGINFO class probabilities
+    let sum = 0;
+    const filtered = [];
+    for (const idStr of Object.keys(VOGINFO_CLASSES)) {
+        const idx = Number(idStr);
+        if (idx < probs.length) {
+            filtered.push({ prob: probs[idx], idx });
+            sum += probs[idx];
+        }
+    }
+    // Renormalize
+    if (sum > 0) {
+        for (const f of filtered) f.prob /= sum;
+    }
+    // Sort descending
+    filtered.sort((a, b) => b.prob - a.prob);
+    return filtered.slice(0, k);
+}
+
+/**
+ * Get display label for a class index (uses VOGINFO mapping if available).
+ */
+function getDisplayLabel(idx) {
+    const vc = VOGINFO_CLASSES[idx];
+    if (vc) return vc.display;
+    return meta.id2label[String(idx)] || `class_${idx}`;
+}
+
 // --- Sliding Window Sequence Recognition ---
 
 const WINDOW_SIZE = 30;   // frames per window (will be interpolated to SEQ_LENGTH=64)
 const WINDOW_STEP = 10;   // step in frames between windows
-const CONFIDENCE_THRESHOLD = 0.10; // minimum confidence to accept a gesture
+const CONFIDENCE_THRESHOLD = 0.15; // raised from 0.10 — with 86 classes, can be stricter
 
 /**
  * Run sliding window classification over an array of raw landmark frames.
@@ -648,9 +777,9 @@ async function slidingWindowClassify(allFrames, progressCallback) {
         const input = preprocessLandmarks(windowFrames);
         const logits = await runInference(input);
         const probs = softmax(Array.from(logits));
-        const top1 = topK(probs, 1)[0];
+        const top1 = topKFiltered(probs, 1)[0];
 
-        const label = meta.id2label[String(top1.idx)] || `class_${top1.idx}`;
+        const label = getDisplayLabel(top1.idx);
         console.log(`[RSL] Window ${i}-${i+WINDOW_SIZE}: ${label} ${(top1.prob*100).toFixed(1)}% ${top1.prob >= CONFIDENCE_THRESHOLD ? '✓' : '✗'}`);
         windows.push({
             label: top1.prob >= CONFIDENCE_THRESHOLD ? label : null,
@@ -671,9 +800,9 @@ async function slidingWindowClassify(allFrames, progressCallback) {
         const input = preprocessLandmarks(allFrames);
         const logits = await runInference(input);
         const probs = softmax(Array.from(logits));
-        const top1 = topK(probs, 1)[0];
-        const label = meta.id2label[String(top1.idx)] || `class_${top1.idx}`;
-        console.log(`[RSL] Window ${i}-${i+WINDOW_SIZE}: ${label} ${(top1.prob*100).toFixed(1)}% ${top1.prob >= CONFIDENCE_THRESHOLD ? '✓' : '✗'}`);
+        const top1 = topKFiltered(probs, 1)[0];
+        const label = getDisplayLabel(top1.idx);
+        console.log(`[RSL] Short video: ${label} ${(top1.prob*100).toFixed(1)}% ${top1.prob >= CONFIDENCE_THRESHOLD ? '✓' : '✗'}`);
         windows.push({
             label: top1.prob >= CONFIDENCE_THRESHOLD ? label : null,
             prob: top1.prob, idx: top1.idx,
@@ -685,32 +814,63 @@ async function slidingWindowClassify(allFrames, progressCallback) {
 }
 
 /**
- * CTC-like collapse: remove consecutive duplicates and nulls.
- * Returns array of { label, prob, startFrame, endFrame } — merged spans.
+ * Majority voting across overlapping windows.
+ * For each frame position, all windows that cover it vote.
+ * Returns per-frame majority label, then collapses consecutive duplicates.
  */
-function collapseSequence(windows) {
+function collapseWithVoting(windows) {
+    if (windows.length === 0) return [];
+
+    // Find frame range
+    const maxFrame = Math.max(...windows.map(w => w.endFrame));
+    const minFrame = Math.min(...windows.map(w => w.startFrame));
+
+    // Per-frame vote accumulation: label → total probability
+    const frameVotes = [];
+    for (let f = minFrame; f <= maxFrame; f++) {
+        const votes = {};
+        for (const w of windows) {
+            if (w.label && f >= w.startFrame && f <= w.endFrame) {
+                votes[w.label] = (votes[w.label] || 0) + w.prob;
+            }
+        }
+        frameVotes.push(votes);
+    }
+
+    // Per-frame winner
+    const perFrame = frameVotes.map((votes, fi) => {
+        const entries = Object.entries(votes);
+        if (entries.length === 0) return null;
+        entries.sort((a, b) => b[1] - a[1]);
+        return { label: entries[0][0], prob: entries[0][1] };
+    });
+
+    // CTC-like collapse: merge consecutive same labels
     const collapsed = [];
     let current = null;
-
-    for (const w of windows) {
-        if (w.label === null) {
-            // Gap — flush current
+    for (let i = 0; i < perFrame.length; i++) {
+        const pf = perFrame[i];
+        if (!pf) {
             if (current) { collapsed.push(current); current = null; }
             continue;
         }
-        if (current && current.label === w.label) {
-            // Same gesture — extend span, keep max probability
-            current.endFrame = w.endFrame;
-            current.prob = Math.max(current.prob, w.prob);
+        if (current && current.label === pf.label) {
+            current.endFrame = minFrame + i;
+            current.prob = Math.max(current.prob, pf.prob);
         } else {
-            // New gesture
             if (current) collapsed.push(current);
-            current = { ...w };
+            current = {
+                label: pf.label,
+                prob: pf.prob,
+                startFrame: minFrame + i,
+                endFrame: minFrame + i,
+            };
         }
     }
     if (current) collapsed.push(current);
 
-    return collapsed;
+    // Filter out no_event from final sequence
+    return collapsed.filter(c => c.label !== 'no_event');
 }
 
 /**
@@ -758,8 +918,8 @@ async function recognizeSequence() {
             `${w.label} (${(w.prob*100).toFixed(1)}%) [f${w.startFrame}-${w.endFrame}]`
         ));
 
-        const sequence = collapseSequence(windows);
-        console.log('[RSL] Collapsed sequence:', sequence.map(s => s.label));
+        const sequence = collapseWithVoting(windows);
+        console.log('[RSL] Collapsed sequence (with voting):', sequence.map(s => s.label));
 
         setProgress(100, 'Готово');
         showSequenceResults(sequence);
@@ -862,8 +1022,8 @@ async function recognizeVideo() {
         const logits = await runInference(input);
         console.log('[RSL] Inference done, logits length:', logits.length);
         const probs = softmax(Array.from(logits));
-        const top = topK(probs, TOP_K);
-        console.log('[RSL] Top results:', top.map(r => meta.id2label[String(r.idx)] + ' (' + (r.prob*100).toFixed(1) + '%)'));
+        const top = topKFiltered(probs, TOP_K);
+        console.log('[RSL] Top results (filtered):', top.map(r => getDisplayLabel(r.idx) + ' (' + (r.prob*100).toFixed(1) + '%)'));
 
         setProgress(100, 'Готово');
         showResults(top);
@@ -899,11 +1059,11 @@ async function runPipelineOnFrames(framesData) {
         setProgress(80, 'Классификация (ONNX)...');
         const logits = await runInference(input);
         const probs = softmax(Array.from(logits));
-        const top = topK(probs, TOP_K);
+        const top = topKFiltered(probs, TOP_K);
 
         // Log to console
         top.forEach((r, i) => {
-            const label = meta.id2label[String(r.idx)] || `class_${r.idx}`;
+            const label = getDisplayLabel(r.idx);
             console.log(`[RSL] #${i+1}: ${label} (${(r.prob*100).toFixed(1)}%)`);
         });
 
@@ -928,7 +1088,7 @@ function showWebcamResult(topResults) {
         return;
     }
 
-    const bestLabel = meta.id2label[String(topResults[0].idx)] || '';
+    const bestLabel = getDisplayLabel(topResults[0].idx);
     const bestConf = (topResults[0].prob * 100).toFixed(1);
     overlay.textContent = `${bestLabel} — ${bestConf}%`;
     overlay.classList.add('visible');
@@ -953,7 +1113,7 @@ function showResults(topResults, errorMsg) {
 
     let html = '';
     topResults.forEach((r, i) => {
-        const label = meta.id2label[String(r.idx)] || `class_${r.idx}`;
+        const label = getDisplayLabel(r.idx);
         const pct = (r.prob * 100).toFixed(1);
         const rankClass = i === 0 ? 'top' : '';
         html += `
@@ -969,7 +1129,7 @@ function showResults(topResults, errorMsg) {
         </div>`;
     });
 
-    const bestLabel = meta.id2label[String(topResults[0].idx)] || '';
+    const bestLabel = getDisplayLabel(topResults[0].idx);
     const bestConf = (topResults[0].prob * 100).toFixed(1);
     html += `
     <div class="translated-text">
