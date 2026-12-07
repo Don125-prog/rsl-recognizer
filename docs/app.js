@@ -235,6 +235,7 @@ async function startWebcam() {
         document.getElementById('btnStartCam').style.display = 'none';
         document.getElementById('btnStopCam').style.display = '';
         document.getElementById('btnRecord').disabled = false;
+        document.getElementById('btnRecordPhrase').disabled = false;
     } catch (err) {
         alert('Не удалось включить камеру: ' + err.message);
     }
@@ -250,16 +251,27 @@ function stopWebcam() {
     document.getElementById('btnStartCam').style.display = '';
     document.getElementById('btnStopCam').style.display = 'none';
     document.getElementById('btnRecord').disabled = true;
+    document.getElementById('btnRecordPhrase').disabled = true;
     isRecording = false;
 }
 
-function toggleRecording() {
+/**
+ * Generic webcam recording function.
+ * @param {number} durationSec - how many seconds to record
+ * @param {string} mode - 'gesture' (single) or 'phrase' (sliding window)
+ */
+function recordWebcam(durationSec, mode) {
     if (isRecording) return;
     isRecording = true;
     recordedFrames = [];
-    const btn = document.getElementById('btnRecord');
-    btn.textContent = 'Запись...';
-    btn.disabled = true;
+
+    const btnGesture = document.getElementById('btnRecord');
+    const btnPhrase = document.getElementById('btnRecordPhrase');
+    const activeBtn = mode === 'phrase' ? btnPhrase : btnGesture;
+
+    btnGesture.disabled = true;
+    btnPhrase.disabled = true;
+    activeBtn.textContent = `Запись... ${durationSec}с`;
 
     const vid = document.getElementById('webcamVideo');
     const canvas = document.createElement('canvas');
@@ -267,19 +279,35 @@ function toggleRecording() {
     canvas.height = vid.videoHeight || 480;
     const ctx = canvas.getContext('2d');
 
-    // Record frames for 2 seconds at ~15fps
     const fps = 15;
     let count = 0;
-    const maxFrames = fps * 2;
+    const maxFrames = fps * durationSec;
+    let remaining = durationSec;
+
+    // Countdown timer
+    const countdownInterval = setInterval(() => {
+        remaining--;
+        if (remaining > 0) {
+            activeBtn.textContent = `Запись... ${remaining}с`;
+        }
+    }, 1000);
 
     const captureInterval = setInterval(async () => {
         if (count >= maxFrames || !isRecording) {
             clearInterval(captureInterval);
+            clearInterval(countdownInterval);
             isRecording = false;
-            btn.textContent = 'Записать жест (2 сек)';
-            btn.disabled = false;
+            btnGesture.textContent = 'Жест (2 сек)';
+            btnPhrase.textContent = 'Фраза (5 сек)';
+            btnGesture.disabled = false;
+            btnPhrase.disabled = false;
+
             if (recordedFrames.length > 0) {
-                await runPipelineOnFrames(recordedFrames);
+                if (mode === 'phrase') {
+                    await runPhraseOnFrames(recordedFrames);
+                } else {
+                    await runPipelineOnFrames(recordedFrames);
+                }
             }
             return;
         }
@@ -289,6 +317,65 @@ function toggleRecording() {
         if (result) recordedFrames.push(result.flat);
         count++;
     }, 1000 / fps);
+}
+
+function toggleRecording() {
+    recordWebcam(2, 'gesture');
+}
+
+function toggleRecordingPhrase() {
+    recordWebcam(5, 'phrase');
+}
+
+/**
+ * Run sliding window sequence pipeline on webcam-recorded frames.
+ */
+async function runPhraseOnFrames(framesData) {
+    document.getElementById('progressPanel').style.display = 'block';
+    document.getElementById('resultsPanel').style.display = 'none';
+
+    try {
+        const validFrames = framesData.filter(f => f !== null);
+        if (validFrames.length === 0) {
+            console.log('[RSL] No hand detected in any frame');
+            showSequenceResults([], 'Рука не обнаружена');
+            showWebcamResult(null);
+            return;
+        }
+
+        console.log(`[RSL] Webcam phrase: ${validFrames.length} frames with hand`);
+        setProgress(50, `Скользящее окно: ${validFrames.length} кадров...`);
+
+        const windows = await slidingWindowClassify(validFrames, (done, total) => {
+            const pct = 50 + Math.round((done / total) * 40);
+            setProgress(pct, `Классификация: окно ${done}/${total}`);
+        });
+
+        const sequence = collapseWithVoting(windows);
+        console.log('[RSL] Webcam phrase result:', sequence.map(s => s.label));
+
+        setProgress(100, 'Готово');
+        showSequenceResults(sequence, null, windows);
+
+        // Show first gesture on webcam overlay
+        if (sequence.length > 0) {
+            const text = glossToText(sequence.map(s => s.label));
+            const overlay = document.getElementById('webcamResultOverlay');
+            if (overlay) {
+                overlay.textContent = text;
+                overlay.classList.add('visible');
+                clearTimeout(overlay._hideTimer);
+                overlay._hideTimer = setTimeout(() => overlay.classList.remove('visible'), 8000);
+            }
+        } else {
+            showWebcamResult(null);
+        }
+
+    } catch (err) {
+        setProgress(0, 'Ошибка: ' + err.message);
+        console.error('[RSL] Webcam phrase error:', err);
+        showWebcamResult(null);
+    }
 }
 
 // --- Skeleton Drawing ---
@@ -777,7 +864,8 @@ async function slidingWindowClassify(allFrames, progressCallback) {
         const input = preprocessLandmarks(windowFrames);
         const logits = await runInference(input);
         const probs = softmax(Array.from(logits));
-        const top1 = topKFiltered(probs, 1)[0];
+        const top5 = topKFiltered(probs, 5);
+        const top1 = top5[0];
 
         const label = getDisplayLabel(top1.idx);
         console.log(`[RSL] Window ${i}-${i+WINDOW_SIZE}: ${label} ${(top1.prob*100).toFixed(1)}% ${top1.prob >= CONFIDENCE_THRESHOLD ? '✓' : '✗'}`);
@@ -785,6 +873,7 @@ async function slidingWindowClassify(allFrames, progressCallback) {
             label: top1.prob >= CONFIDENCE_THRESHOLD ? label : null,
             prob: top1.prob,
             idx: top1.idx,
+            top5: top5.map(t => ({ label: getDisplayLabel(t.idx), prob: t.prob, idx: t.idx })),
             startFrame: i,
             endFrame: i + WINDOW_SIZE - 1,
         });
@@ -837,12 +926,14 @@ function collapseWithVoting(windows) {
         frameVotes.push(votes);
     }
 
-    // Per-frame winner
+    // Per-frame winner (normalize accumulated votes to max 1.0)
     const perFrame = frameVotes.map((votes, fi) => {
         const entries = Object.entries(votes);
         if (entries.length === 0) return null;
         entries.sort((a, b) => b[1] - a[1]);
-        return { label: entries[0][0], prob: entries[0][1] };
+        const totalVotes = entries.reduce((s, e) => s + e[1], 0);
+        const normProb = totalVotes > 0 ? entries[0][1] / totalVotes : 0;
+        return { label: entries[0][0], prob: normProb };
     });
 
     // CTC-like collapse: merge consecutive same labels
@@ -922,7 +1013,7 @@ async function recognizeSequence() {
         console.log('[RSL] Collapsed sequence (with voting):', sequence.map(s => s.label));
 
         setProgress(100, 'Готово');
-        showSequenceResults(sequence);
+        showSequenceResults(sequence, null, windows);
 
     } catch (err) {
         setProgress(0, 'Ошибка: ' + err.message);
@@ -938,7 +1029,7 @@ async function recognizeSequence() {
 /**
  * Display sequence recognition results — timeline of gestures.
  */
-function showSequenceResults(sequence, errorMsg) {
+function showSequenceResults(sequence, errorMsg, windows) {
     const panel = document.getElementById('resultsPanel');
     const container = document.getElementById('resultsContainer');
     panel.style.display = 'block';
@@ -978,6 +1069,34 @@ function showSequenceResults(sequence, errorMsg) {
         <h3>Текст</h3>
         <p>${escapeHtml(textStr)}</p>
     </div>`;
+
+    // Top-5 per window (if windows data available)
+    if (windows && windows.length > 0) {
+        html += '<h3 style="margin:16px 0 8px;color:var(--text)">Топ-5 по окнам</h3>';
+        html += '<div class="windows-top5-container">';
+        windows.forEach((w, wi) => {
+            if (!w.top5) return;
+            const best = w.top5[0];
+            const isActive = best.prob >= CONFIDENCE_THRESHOLD;
+            html += `<div class="window-top5-col ${isActive ? '' : 'window-inactive'}">`;
+            html += `<div class="window-top5-header">Окно ${wi + 1}</div>`;
+            w.top5.forEach((t, ti) => {
+                const pct = (t.prob * 100).toFixed(1);
+                const barW = Math.max(2, t.prob * 100);
+                const isTop = ti === 0 && isActive;
+                html += `
+                <div class="window-top5-row ${isTop ? 'top5-winner' : ''}">
+                    <span class="top5-label">${escapeHtml(t.label)}</span>
+                    <div class="top5-bar-bg">
+                        <div class="top5-bar" style="width:${barW}%"></div>
+                    </div>
+                    <span class="top5-pct">${pct}%</span>
+                </div>`;
+            });
+            html += '</div>';
+        });
+        html += '</div>';
+    }
 
     container.innerHTML = html;
 }
