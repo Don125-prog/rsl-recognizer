@@ -280,6 +280,7 @@ function startLiveSkeleton() {
     const tmpCtx = tmpCanvas.getContext('2d');
     let lastTime = 0;
     const minInterval = 1000 / 12; // ~12 fps
+    let busy = false; // guard against overlapping MediaPipe sends
 
     async function loop(timestamp) {
         if (!webcamStream) return; // camera stopped
@@ -287,6 +288,7 @@ function startLiveSkeleton() {
 
         if (timestamp - lastTime < minInterval) return;
         if (isRecording) return; // recording loop draws its own skeleton
+        if (busy) return; // previous extraction still running
         lastTime = timestamp;
 
         const w = vid.videoWidth || 640;
@@ -295,6 +297,7 @@ function startLiveSkeleton() {
         tmpCanvas.height = h;
         tmpCtx.drawImage(vid, 0, 0, w, h);
 
+        busy = true;
         try {
             const result = await extractLandmarksFromCanvas(tmpCanvas);
             if (result && result.allHandLandmarks) {
@@ -306,10 +309,12 @@ function startLiveSkeleton() {
                 octx.clearRect(0, 0, w, h);
             }
         } catch (e) {
-            // ignore transient MediaPipe errors
+            console.warn('[RSL] Live skeleton error:', e);
         }
+        busy = false;
     }
     webcamSkeletonId = requestAnimationFrame(loop);
+    console.log('[RSL] Live skeleton started');
 }
 
 function stopLiveSkeleton() {

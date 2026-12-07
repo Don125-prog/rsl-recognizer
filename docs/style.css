@@ -158,6 +158,14 @@ header p {
     pointer-events: none;
 }
 
+#webcamOverlay {
+    position: absolute;
+    top: 0;
+    left: 0;
+    pointer-events: none;
+    z-index: 10;
+}
+
 /* --- Webcam --- */
 .webcam-section {
     display: none;
