@@ -152,7 +152,20 @@ function switchMode(mode) {
 
     document.getElementById('uploadPanel').style.display = mode === 'upload' ? 'block' : 'none';
     document.getElementById('webcamPanel').style.display = mode === 'webcam' ? 'block' : 'none';
-    if (mode === 'upload') stopWebcam();
+
+    if (mode === 'webcam') {
+        // Hide video preview and results when switching to webcam
+        document.getElementById('previewPanel').style.display = 'none';
+        document.getElementById('progressPanel').style.display = 'none';
+        document.getElementById('resultsPanel').style.display = 'none';
+        stopSkeletonPlayback();
+    }
+    if (mode === 'upload') {
+        stopWebcam();
+        // Hide webcam result overlay
+        const wo = document.getElementById('webcamResultOverlay');
+        if (wo) wo.classList.remove('visible');
+    }
 }
 
 function resetUI() {
@@ -606,7 +619,7 @@ function glossToText(glosses) {
 
 const WINDOW_SIZE = 30;   // frames per window (will be interpolated to SEQ_LENGTH=64)
 const WINDOW_STEP = 10;   // step in frames between windows
-const CONFIDENCE_THRESHOLD = 0.25; // minimum confidence to accept a gesture
+const CONFIDENCE_THRESHOLD = 0.05; // minimum confidence to accept a gesture
 
 /**
  * Run sliding window classification over an array of raw landmark frames.
@@ -622,8 +635,8 @@ async function slidingWindowClassify(allFrames, progressCallback) {
 
         // Check if window has enough hand detections (non-zero frames)
         const handFrames = windowFrames.filter(f => f.some(v => v !== 0));
-        if (handFrames.length < WINDOW_SIZE * 0.3) {
-            // Less than 30% hand detection — skip this window
+        if (handFrames.length < WINDOW_SIZE * 0.1) {
+            console.log(`[RSL] Window ${i}-${i+WINDOW_SIZE}: skipped (hand in ${handFrames.length}/${WINDOW_SIZE} frames)`);
             windows.push({
                 label: null, prob: 0, idx: -1,
                 startFrame: i, endFrame: i + WINDOW_SIZE - 1,
@@ -637,6 +650,7 @@ async function slidingWindowClassify(allFrames, progressCallback) {
         const top1 = topK(probs, 1)[0];
 
         const label = meta.id2label[String(top1.idx)] || `class_${top1.idx}`;
+        console.log(`[RSL] Window ${i}-${i+WINDOW_SIZE}: ${label} (${(top1.prob*100).toFixed(1)}%) ${top1.prob >= CONFIDENCE_THRESHOLD ? 'ACCEPT' : 'REJECT (<threshold)'}`);
         windows.push({
             label: top1.prob >= CONFIDENCE_THRESHOLD ? label : null,
             prob: top1.prob,
@@ -658,6 +672,7 @@ async function slidingWindowClassify(allFrames, progressCallback) {
         const probs = softmax(Array.from(logits));
         const top1 = topK(probs, 1)[0];
         const label = meta.id2label[String(top1.idx)] || `class_${top1.idx}`;
+        console.log(`[RSL] Window ${i}-${i+WINDOW_SIZE}: ${label} (${(top1.prob*100).toFixed(1)}%) ${top1.prob >= CONFIDENCE_THRESHOLD ? 'ACCEPT' : 'REJECT (<threshold)'}`);
         windows.push({
             label: top1.prob >= CONFIDENCE_THRESHOLD ? label : null,
             prob: top1.prob, idx: top1.idx,
