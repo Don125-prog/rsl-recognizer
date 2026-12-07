@@ -627,6 +627,9 @@ const CONFIDENCE_THRESHOLD = 0.05; // minimum confidence to accept a gesture
  * Returns array of { label, prob, startFrame, endFrame } for each window.
  */
 async function slidingWindowClassify(allFrames, progressCallback) {
+    console.log(`[RSL] slidingWindowClassify called: ${allFrames.length} frames, WINDOW_SIZE=${WINDOW_SIZE}, WINDOW_STEP=${WINDOW_STEP}`);
+    console.log(`[RSL] First frame type: ${typeof allFrames[0]}, isArray: ${Array.isArray(allFrames[0])}, length: ${allFrames[0] ? allFrames[0].length : 'N/A'}`);
+    console.log(`[RSL] Loop condition: i <= ${allFrames.length - WINDOW_SIZE}, will produce ${Math.floor((allFrames.length - WINDOW_SIZE) / WINDOW_STEP) + 1} windows`);
     const windows = [];
     const totalWindows = Math.max(1, Math.floor((allFrames.length - WINDOW_SIZE) / WINDOW_STEP) + 1);
 
