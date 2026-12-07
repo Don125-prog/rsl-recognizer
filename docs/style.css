@@ -212,6 +212,21 @@ header p {
 
 .btn-secondary:hover { background: var(--border); }
 
+.btn-skeleton {
+    background: linear-gradient(135deg, #2d7d46, #1a5c32);
+    color: #fff;
+    border: 1px solid #3a9956;
+}
+
+.btn-skeleton:hover { background: linear-gradient(135deg, #3a9956, #2d7d46); }
+
+.btn-skeleton:disabled {
+    background: var(--surface-alt);
+    color: var(--text-dim);
+    border-color: var(--border);
+    cursor: not-allowed;
+}
+
 /* --- Progress --- */
 .progress-section {
     display: none;

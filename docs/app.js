@@ -1,6 +1,7 @@
 /* ===================================================================
    RSL Recognizer — app.js
    Video → MediaPipe Hands → ONNX Classifier → Gloss
+   + Skeleton overlay visualization
    =================================================================== */
 
 // --- Global State ---
@@ -16,11 +17,48 @@ let recordTimer = null;
 let mpResolve = null;
 let isProcessing = false;
 
+// Skeleton playback state
+let skeletonPlaying = false;
+let skeletonAnimId = null;
+
 const MODEL_PATH  = 'model/gesture_classifier.onnx';
 const META_PATH   = 'model/model_meta.json';
 const SEQ_LENGTH  = 64;
 const N_FEATURES  = 63;
 const TOP_K       = 5;
+
+// MediaPipe Hands connections (pairs of landmark indices)
+const HAND_CONNECTIONS = [
+    [0,1],[1,2],[2,3],[3,4],       // thumb
+    [0,5],[5,6],[6,7],[7,8],       // index
+    [0,9],[9,10],[10,11],[11,12],   // middle
+    [0,13],[13,14],[14,15],[15,16], // ring
+    [0,17],[17,18],[18,19],[19,20], // pinky
+    [5,9],[9,13],[13,17],          // palm cross-connections
+];
+
+// Colors for finger groups
+const FINGER_COLORS = {
+    thumb:  '#FF4444',
+    index:  '#FF8800',
+    middle: '#FFDD00',
+    ring:   '#44DD44',
+    pinky:  '#4488FF',
+    palm:   '#CCCCCC',
+};
+
+function getConnectionColor(i0, i1) {
+    if ([0,1,2,3,4].includes(i0) && [0,1,2,3,4].includes(i1)) return FINGER_COLORS.thumb;
+    if ([5,6,7,8].includes(i0) && [5,6,7,8].includes(i1)) return FINGER_COLORS.index;
+    if ((i0 === 0 && i1 === 5) || (i0 === 5 && i1 === 0)) return FINGER_COLORS.index;
+    if ([9,10,11,12].includes(i0) && [9,10,11,12].includes(i1)) return FINGER_COLORS.middle;
+    if ((i0 === 0 && i1 === 9) || (i0 === 9 && i1 === 0)) return FINGER_COLORS.middle;
+    if ([13,14,15,16].includes(i0) && [13,14,15,16].includes(i1)) return FINGER_COLORS.ring;
+    if ((i0 === 0 && i1 === 13) || (i0 === 13 && i1 === 0)) return FINGER_COLORS.ring;
+    if ([17,18,19,20].includes(i0) && [17,18,19,20].includes(i1)) return FINGER_COLORS.pinky;
+    if ((i0 === 0 && i1 === 17) || (i0 === 17 && i1 === 0)) return FINGER_COLORS.pinky;
+    return FINGER_COLORS.palm;
+}
 
 // --- Init ---
 window.addEventListener('DOMContentLoaded', init);
@@ -66,6 +104,7 @@ async function init() {
         });
 
         // Set onResults ONCE — it resolves the current mpResolve promise
+        // Now returns BOTH flat array (for classifier) and landmarks (for drawing)
         mpHands.onResults((results) => {
             if (mpResolve) {
                 const resolve = mpResolve;
@@ -76,7 +115,7 @@ async function init() {
                     for (const lm of hand) {
                         flat.push(lm.x, lm.y, lm.z);
                     }
-                    resolve(flat);
+                    resolve({ flat, landmarks: hand });
                 } else {
                     resolve(null);
                 }
@@ -121,10 +160,12 @@ function resetUI() {
     document.getElementById('progressPanel').style.display = 'none';
     document.getElementById('resultsPanel').style.display = 'none';
     document.getElementById('uploadPanel').style.display = '';
+    stopSkeletonPlayback();
     const vid = document.getElementById('previewVideo');
     vid.pause();
     vid.removeAttribute('src');
     vid.load();
+    clearOverlay();
 }
 
 function setProgress(pct, text) {
@@ -160,6 +201,14 @@ function loadVideoFile(file) {
     document.getElementById('previewPanel').style.display = '';
     document.getElementById('resultsPanel').style.display = 'none';
     document.getElementById('progressPanel').style.display = 'none';
+    stopSkeletonPlayback();
+    clearOverlay();
+    // Reset skeleton button
+    const btnSkeleton = document.getElementById('btnSkeleton');
+    if (btnSkeleton) {
+        btnSkeleton.textContent = 'Показать скелет';
+        btnSkeleton.disabled = false;
+    }
 }
 
 // --- Webcam ---
@@ -223,10 +272,144 @@ function toggleRecording() {
         }
         ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
 
-        const landmarks = await extractLandmarksFromCanvas(canvas);
-        if (landmarks) recordedFrames.push(landmarks);
+        const result = await extractLandmarksFromCanvas(canvas);
+        if (result) recordedFrames.push(result.flat);
         count++;
     }, 1000 / fps);
+}
+
+// --- Skeleton Drawing ---
+
+/**
+ * Draw hand landmarks and connections on a canvas overlay.
+ * @param {HTMLCanvasElement} overlayCanvas - the canvas to draw on
+ * @param {Array} landmarks - array of 21 {x, y, z} objects (normalized 0..1)
+ * @param {number} videoWidth - actual video pixel width
+ * @param {number} videoHeight - actual video pixel height
+ */
+function drawHandSkeleton(overlayCanvas, landmarks, videoWidth, videoHeight) {
+    const ctx = overlayCanvas.getContext('2d');
+
+    // Match canvas resolution to video so coordinates line up
+    overlayCanvas.width = videoWidth;
+    overlayCanvas.height = videoHeight;
+    ctx.clearRect(0, 0, videoWidth, videoHeight);
+
+    if (!landmarks || landmarks.length < 21) return;
+
+    // Convert normalized coords to pixel coords
+    const pts = landmarks.map(lm => ({
+        x: lm.x * videoWidth,
+        y: lm.y * videoHeight,
+    }));
+
+    // Draw connections (lines between landmarks)
+    ctx.lineWidth = 3;
+    for (const [i0, i1] of HAND_CONNECTIONS) {
+        ctx.strokeStyle = getConnectionColor(i0, i1);
+        ctx.beginPath();
+        ctx.moveTo(pts[i0].x, pts[i0].y);
+        ctx.lineTo(pts[i1].x, pts[i1].y);
+        ctx.stroke();
+    }
+
+    // Draw landmark dots
+    for (let i = 0; i < pts.length; i++) {
+        // Bigger dots for wrist (0) and fingertips (4,8,12,16,20)
+        const isTip = (i === 0 || i === 4 || i === 8 || i === 12 || i === 16 || i === 20);
+        const radius = isTip ? 6 : 4;
+
+        ctx.fillStyle = '#FFFFFF';
+        ctx.strokeStyle = '#000000';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(pts[i].x, pts[i].y, radius, 0, 2 * Math.PI);
+        ctx.fill();
+        ctx.stroke();
+    }
+}
+
+function clearOverlay() {
+    const overlay = document.getElementById('overlayCanvas');
+    if (overlay) {
+        const ctx = overlay.getContext('2d');
+        ctx.clearRect(0, 0, overlay.width, overlay.height);
+    }
+}
+
+// --- Skeleton Playback (real-time) ---
+
+async function toggleSkeletonPlayback() {
+    if (skeletonPlaying) {
+        stopSkeletonPlayback();
+        return;
+    }
+
+    const videoEl = document.getElementById('previewVideo');
+    if (!videoEl.src && !videoEl.currentSrc) return;
+
+    const btn = document.getElementById('btnSkeleton');
+    btn.textContent = 'Остановить скелет';
+    skeletonPlaying = true;
+
+    const overlay = document.getElementById('overlayCanvas');
+    const tmpCanvas = document.createElement('canvas');
+    const tmpCtx = tmpCanvas.getContext('2d');
+
+    // Ensure metadata loaded
+    if (videoEl.readyState < 1) {
+        await new Promise((resolve) => {
+            videoEl.onloadedmetadata = resolve;
+        });
+    }
+
+    // Start video playback from beginning
+    videoEl.muted = true;
+    videoEl.currentTime = 0;
+    await videoEl.play();
+
+    console.log('[RSL] Skeleton playback started');
+
+    // Animation loop: grab frame → MediaPipe → draw skeleton
+    async function processFrame() {
+        if (!skeletonPlaying || videoEl.paused || videoEl.ended) {
+            if (videoEl.ended) {
+                stopSkeletonPlayback();
+            }
+            return;
+        }
+
+        tmpCanvas.width = videoEl.videoWidth;
+        tmpCanvas.height = videoEl.videoHeight;
+        tmpCtx.drawImage(videoEl, 0, 0);
+
+        const result = await extractLandmarksFromCanvas(tmpCanvas);
+        if (result && result.landmarks) {
+            drawHandSkeleton(overlay, result.landmarks, videoEl.videoWidth, videoEl.videoHeight);
+        } else {
+            clearOverlay();
+        }
+
+        if (skeletonPlaying) {
+            skeletonAnimId = requestAnimationFrame(processFrame);
+        }
+    }
+
+    skeletonAnimId = requestAnimationFrame(processFrame);
+}
+
+function stopSkeletonPlayback() {
+    skeletonPlaying = false;
+    if (skeletonAnimId) {
+        cancelAnimationFrame(skeletonAnimId);
+        skeletonAnimId = null;
+    }
+    const btn = document.getElementById('btnSkeleton');
+    if (btn) {
+        btn.textContent = 'Показать скелет';
+    }
+    clearOverlay();
+    console.log('[RSL] Skeleton playback stopped');
 }
 
 // --- Landmark Extraction ---
@@ -245,6 +428,8 @@ async function extractLandmarksFromVideo(videoEl) {
     const canvas = document.createElement('canvas');
     const ctx = canvas.getContext('2d');
     const frames = [];
+
+    const overlay = document.getElementById('overlayCanvas');
 
     // Ensure video metadata is loaded
     if (videoEl.readyState < 1) {
@@ -283,12 +468,15 @@ async function extractLandmarksFromVideo(videoEl) {
         ctx.drawImage(videoEl, 0, 0);
 
         // Extract landmarks via MediaPipe
-        const lm = await extractLandmarksFromCanvas(canvas);
-        if (lm) {
-            frames.push(lm);
+        const result = await extractLandmarksFromCanvas(canvas);
+        if (result) {
+            frames.push(result.flat);
             handDetected++;
+            // Draw skeleton on overlay during extraction — user sees it
+            drawHandSkeleton(overlay, result.landmarks, videoEl.videoWidth, videoEl.videoHeight);
         } else {
             frames.push(new Array(N_FEATURES).fill(0));
+            clearOverlay();
         }
 
         const pct = Math.round(((idx + 1) / times.length) * 60);
@@ -303,7 +491,6 @@ async function extractLandmarksFromVideo(videoEl) {
 // Helper: seek video to a specific time and wait for it
 function seekTo(videoEl, time) {
     return new Promise((resolve) => {
-        // If already at this time (within tolerance), resolve immediately
         if (Math.abs(videoEl.currentTime - time) < 0.01) {
             resolve();
             return;
@@ -334,13 +521,11 @@ function preprocessLandmarks(framesData) {
     const result = new Float32Array(sl * nf);
 
     if (nFrames === 1) {
-        // Repeat single frame
         for (let t = 0; t < sl; t++)
             for (let j = 0; j < nf; j++)
                 result[t * nf + j] = padded[0][j];
     } else {
         for (let j = 0; j < nf; j++) {
-            // Build column
             const col = padded.map(f => f[j]);
             for (let t = 0; t < sl; t++) {
                 const frac = t / (sl - 1) * (nFrames - 1);
@@ -370,7 +555,7 @@ async function runInference(inputData) {
     const feeds = { [inputName]: tensor };
     const output = await onnxSession.run(feeds);
     const outputName = onnxSession.outputNames[0];
-    return output[outputName].data; // logits
+    return output[outputName].data;
 }
 
 function softmax(logits) {
@@ -395,10 +580,13 @@ async function recognizeVideo() {
     const videoEl = document.getElementById('previewVideo');
     if (!videoEl.src && !videoEl.currentSrc) return;
 
+    stopSkeletonPlayback();
     isProcessing = true;
-    document.getElementById('progressPanel').style.display = '';
+    document.getElementById('progressPanel').style.display = 'block';
     document.getElementById('resultsPanel').style.display = 'none';
     document.getElementById('btnRecognize').disabled = true;
+    const btnSkel = document.getElementById('btnSkeleton');
+    if (btnSkel) btnSkel.disabled = true;
 
     try {
         setProgress(5, 'Извлечение landmarks из видео...');
@@ -433,11 +621,12 @@ async function recognizeVideo() {
     } finally {
         isProcessing = false;
         document.getElementById('btnRecognize').disabled = false;
+        if (btnSkel) btnSkel.disabled = false;
     }
 }
 
 async function runPipelineOnFrames(framesData) {
-    document.getElementById('progressPanel').style.display = '';
+    document.getElementById('progressPanel').style.display = 'block';
     document.getElementById('resultsPanel').style.display = 'none';
 
     try {
@@ -468,7 +657,7 @@ async function runPipelineOnFrames(framesData) {
 function showResults(topResults, errorMsg) {
     const panel = document.getElementById('resultsPanel');
     const container = document.getElementById('resultsContainer');
-    panel.style.display = '';
+    panel.style.display = 'block';
 
     if (errorMsg || topResults.length === 0) {
         container.innerHTML = `<p style="color:var(--text-dim);text-align:center;">${errorMsg || 'Нет результатов'}</p>`;
@@ -493,7 +682,6 @@ function showResults(topResults, errorMsg) {
         </div>`;
     });
 
-    // Show best prediction prominently
     const bestLabel = meta.id2label[String(topResults[0].idx)] || '';
     const bestConf = (topResults[0].prob * 100).toFixed(1);
     html += `
@@ -504,10 +692,9 @@ function showResults(topResults, errorMsg) {
 
     container.innerHTML = html;
 
-    // Animate bars
     requestAnimationFrame(() => {
         container.querySelectorAll('.result-bar-fill').forEach(bar => {
-            bar.style.width = bar.style.width; // trigger reflow
+            bar.style.width = bar.style.width;
         });
     });
 }
