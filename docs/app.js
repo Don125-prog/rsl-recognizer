@@ -16,6 +16,7 @@ let recordTimer = null;
 // Resolver for MediaPipe callback — set once, resolved per-frame
 let mpResolve = null;
 let isProcessing = false;
+let webcamSkeletonId = null; // requestAnimationFrame ID for live skeleton
 
 // Skeleton playback state
 let skeletonPlaying = false;
@@ -236,12 +237,72 @@ async function startWebcam() {
         document.getElementById('btnStopCam').style.display = '';
         document.getElementById('btnRecord').disabled = false;
         document.getElementById('btnRecordPhrase').disabled = false;
+        startLiveSkeleton();
     } catch (err) {
         alert('Не удалось включить камеру: ' + err.message);
     }
 }
 
+/**
+ * Live skeleton overlay — draws hand landmarks on webcam feed in real time.
+ * Runs at ~12fps to avoid overloading MediaPipe while camera is on.
+ */
+function startLiveSkeleton() {
+    stopLiveSkeleton();
+    const vid = document.getElementById('webcamVideo');
+    const overlayEl = document.getElementById('webcamOverlay');
+    if (!vid || !overlayEl) return;
+
+    const tmpCanvas = document.createElement('canvas');
+    const tmpCtx = tmpCanvas.getContext('2d');
+    let lastTime = 0;
+    const minInterval = 1000 / 12; // ~12 fps
+
+    async function loop(timestamp) {
+        if (!webcamStream) return; // camera stopped
+        webcamSkeletonId = requestAnimationFrame(loop);
+
+        if (timestamp - lastTime < minInterval) return;
+        if (isRecording) return; // recording loop draws its own skeleton
+        lastTime = timestamp;
+
+        const w = vid.videoWidth || 640;
+        const h = vid.videoHeight || 480;
+        tmpCanvas.width = w;
+        tmpCanvas.height = h;
+        tmpCtx.drawImage(vid, 0, 0, w, h);
+
+        try {
+            const result = await extractLandmarksFromCanvas(tmpCanvas);
+            if (result && result.landmarks) {
+                drawHandSkeleton(overlayEl, result.landmarks, w, h);
+            } else {
+                const octx = overlayEl.getContext('2d');
+                overlayEl.width = w;
+                overlayEl.height = h;
+                octx.clearRect(0, 0, w, h);
+            }
+        } catch (e) {
+            // ignore transient MediaPipe errors
+        }
+    }
+    webcamSkeletonId = requestAnimationFrame(loop);
+}
+
+function stopLiveSkeleton() {
+    if (webcamSkeletonId) {
+        cancelAnimationFrame(webcamSkeletonId);
+        webcamSkeletonId = null;
+    }
+    const overlayEl = document.getElementById('webcamOverlay');
+    if (overlayEl) {
+        const ctx = overlayEl.getContext('2d');
+        ctx.clearRect(0, 0, overlayEl.width, overlayEl.height);
+    }
+}
+
 function stopWebcam() {
+    stopLiveSkeleton();
     if (webcamStream) {
         webcamStream.getTracks().forEach(t => t.stop());
         webcamStream = null;
@@ -314,7 +375,21 @@ function recordWebcam(durationSec, mode) {
         ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
 
         const result = await extractLandmarksFromCanvas(canvas);
-        if (result) recordedFrames.push(result.flat);
+        if (result) {
+            recordedFrames.push(result.flat);
+            // Draw live skeleton overlay
+            const overlayEl = document.getElementById('webcamOverlay');
+            if (overlayEl) {
+                drawHandSkeleton(overlayEl, result.landmarks, vid.videoWidth || 640, vid.videoHeight || 480);
+            }
+        } else {
+            // Clear skeleton when no hand detected
+            const overlayEl = document.getElementById('webcamOverlay');
+            if (overlayEl) {
+                const octx = overlayEl.getContext('2d');
+                octx.clearRect(0, 0, overlayEl.width, overlayEl.height);
+            }
+        }
         count++;
     }, 1000 / fps);
 }

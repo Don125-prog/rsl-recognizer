@@ -542,3 +542,11 @@ footer a {
     color: var(--text-dim);
     font-size: 0.72rem;
 }
+
+/* Live skeleton overlay on webcam */
+#webcamOverlay {
+    position: absolute;
+    top: 0;
+    left: 0;
+    pointer-events: none;
+}
