@@ -20,7 +20,7 @@ let isProcessing = false;
 let webcamSkeletonId = null; // requestAnimationFrame ID for live skeleton
 
 // --- Annotation dataset accumulator ---
-let annotationDataset = []; // array of { label, slovo, frames: [[63 floats], ...] }
+let annotationDataset = []; // array of { label, slovo, frames: [[126 floats], ...] }
 
 // Skeleton playback state
 let skeletonPlaying = false;
@@ -29,7 +29,7 @@ let skeletonAnimId = null;
 const MODEL_PATH  = 'model/gesture_classifier.onnx';
 const META_PATH   = 'model/model_meta.json';
 const SEQ_LENGTH  = 64;
-const N_FEATURES  = 63;
+const N_FEATURES  = 126;
 const TOP_K       = 5;
 
 // MediaPipe Hands connections (pairs of landmark indices)
@@ -109,8 +109,8 @@ async function init() {
         });
 
         // Set onResults ONCE — it resolves the current mpResolve promise
-        // Returns flat array (1 hand, for current classifier), landmarks for all hands (for drawing),
-        // and flat2hands (both hands concatenated, 126 floats — for annotation/future model)
+        // Returns flat (1 hand, for skeleton drawing), flat2hands (both hands, 126 floats — used for classifier),
+        // and landmarks for all hands (for drawing)
         mpHands.onResults((results) => {
             if (mpResolve) {
                 const resolve = mpResolve;
@@ -409,7 +409,7 @@ function recordWebcam(durationSec, mode) {
 
         const result = await extractLandmarksFromCanvas(canvas);
         if (result) {
-            recordedFrames.push(result.flat);
+            recordedFrames.push(result.flat2hands);
             // Also store 2-hand data for annotation
             if (!recordedFrames2h) recordedFrames2h = [];
             recordedFrames2h.push(result.flat2hands);
@@ -701,7 +701,7 @@ async function extractLandmarksFromVideo(videoEl) {
         // Extract landmarks via MediaPipe
         const result = await extractLandmarksFromCanvas(canvas);
         if (result) {
-            frames.push(result.flat);
+            frames.push(result.flat2hands);
             handDetected++;
             // Draw skeleton on overlay during extraction — user sees it (both hands)
             drawAllHandSkeletons(overlay, result.allHandLandmarks, videoEl.videoWidth, videoEl.videoHeight);
@@ -1421,10 +1421,10 @@ function getAnnotationClassList() {
 
 /**
  * Show annotation modal — user picks a class label, then landmarks are saved.
- * @param {Array} framesData - array of flat landmark arrays (63 floats each), nulls for missing frames
+ * @param {Array} framesData - array of flat landmark arrays (126 floats each), nulls for missing frames
  */
 function showAnnotationModal(framesData, nFeatures) {
-    nFeatures = nFeatures || N_FEATURES; // default 63
+    nFeatures = nFeatures || N_FEATURES; // default 126
     // Remove null frames (no hand detected)
     const validFrames = framesData.filter(f => f !== null);
     if (validFrames.length === 0) {
@@ -1567,9 +1567,9 @@ function exportWebcamLandmarks() {
         alert('Сначала запишите жест с камеры');
         return;
     }
-    // Use 2-hand data if available, fallback to 1-hand
-    const data = recordedFrames2h.length > 0 ? [...recordedFrames2h] : [...recordedFrames];
-    showAnnotationModal(data, recordedFrames2h.length > 0 ? 126 : 63);
+    // recordedFrames now stores 2-hand data (126 features)
+    const data = [...recordedFrames];
+    showAnnotationModal(data, N_FEATURES);
 }
 
 /**
