@@ -124,23 +124,46 @@ async function init() {
                     }
 
                     // Both hands — Left at [0..62], Right at [63..125], matching training layout
+                    // Videos in Slovo and webcam are mirrored: Left hand has higher x, Right has lower x
                     const flat2hands = new Array(126).fill(0);
-                    for (let h = 0; h < Math.min(results.multiHandLandmarks.length, 2); h++) {
-                        const hLandmarks = results.multiHandLandmarks[h];
-                        // Determine Left/Right from multiHandedness
-                        let offset = h * 63; // fallback: order as-is
-                        try {
-                            if (results.multiHandedness && results.multiHandedness[h]) {
-                                const cls = results.multiHandedness[h];
-                                const lbl = Array.isArray(cls) ? (cls[0].label || cls[0].categoryName) : (cls.label || cls.categoryName);
-                                if (lbl === 'Left') offset = 0;
-                                else if (lbl === 'Right') offset = 63;
+                    const nHands = Math.min(results.multiHandLandmarks.length, 2);
+                    if (nHands === 2) {
+                        // Two hands: determine Left/Right by average x-coordinate (more stable than multiHandedness)
+                        const avgX = [];
+                        for (let h = 0; h < 2; h++) {
+                            let sx = 0;
+                            for (let j = 0; j < results.multiHandLandmarks[h].length; j++) {
+                                sx += results.multiHandLandmarks[h][j].x;
                             }
-                        } catch(e) { /* use fallback offset */ }
-                        for (let j = 0; j < hLandmarks.length; j++) {
-                            flat2hands[offset + j * 3 + 0] = hLandmarks[j].x;
-                            flat2hands[offset + j * 3 + 1] = hLandmarks[j].y;
-                            flat2hands[offset + j * 3 + 2] = hLandmarks[j].z;
+                            avgX.push(sx / results.multiHandLandmarks[h].length);
+                        }
+                        // Mirrored video: higher avgX = Left hand (offset 0), lower avgX = Right hand (offset 63)
+                        const leftIdx = avgX[0] >= avgX[1] ? 0 : 1;
+                        const rightIdx = 1 - leftIdx;
+                        for (let j = 0; j < results.multiHandLandmarks[leftIdx].length; j++) {
+                            flat2hands[0 + j * 3 + 0] = results.multiHandLandmarks[leftIdx][j].x;
+                            flat2hands[0 + j * 3 + 1] = results.multiHandLandmarks[leftIdx][j].y;
+                            flat2hands[0 + j * 3 + 2] = results.multiHandLandmarks[leftIdx][j].z;
+                        }
+                        for (let j = 0; j < results.multiHandLandmarks[rightIdx].length; j++) {
+                            flat2hands[63 + j * 3 + 0] = results.multiHandLandmarks[rightIdx][j].x;
+                            flat2hands[63 + j * 3 + 1] = results.multiHandLandmarks[rightIdx][j].y;
+                            flat2hands[63 + j * 3 + 2] = results.multiHandLandmarks[rightIdx][j].z;
+                        }
+                    } else if (nHands === 1) {
+                        // One hand: use multiHandedness label, fallback to offset 0 (Left)
+                        let offset = 0;
+                        try {
+                            if (results.multiHandedness && results.multiHandedness[0]) {
+                                const cls = results.multiHandedness[0];
+                                const lbl = Array.isArray(cls) ? (cls[0].label || cls[0].categoryName) : (cls.label || cls.categoryName);
+                                if (lbl === 'Right') offset = 63;
+                            }
+                        } catch(e) { /* fallback: Left */ }
+                        for (let j = 0; j < results.multiHandLandmarks[0].length; j++) {
+                            flat2hands[offset + j * 3 + 0] = results.multiHandLandmarks[0][j].x;
+                            flat2hands[offset + j * 3 + 1] = results.multiHandLandmarks[0][j].y;
+                            flat2hands[offset + j * 3 + 2] = results.multiHandLandmarks[0][j].z;
                         }
                     }
 
