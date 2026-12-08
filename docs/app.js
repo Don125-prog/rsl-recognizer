@@ -1011,99 +1011,7 @@ function glossToText(glosses) {
 }
 
 // --- VOGinfo Class Filter ---
-// Only these 86 classes (52 gestures + 33 dactyl letters + no_event) are considered.
-// Restricting from 1000 to 86 classes dramatically improves precision.
-const VOGINFO_CLASSES = {
-    3: { slovo: "no_event", display: "no_event" },
-    4: { slovo: "Ё", display: "Ё" },
-    5: { slovo: "А", display: "А" },
-    6: { slovo: "Б", display: "Б" },
-    8: { slovo: "В", display: "В" },
-    12: { slovo: "Г", display: "Г" },
-    13: { slovo: "Д", display: "Д" },
-    16: { slovo: "Е", display: "Е" },
-    17: { slovo: "Ж", display: "Ж" },
-    19: { slovo: "З", display: "З" },
-    22: { slovo: "И", display: "И" },
-    23: { slovo: "Й", display: "Й" },
-    24: { slovo: "К", display: "К" },
-    27: { slovo: "Л", display: "Л" },
-    30: { slovo: "М", display: "М" },
-    31: { slovo: "Н", display: "Н" },
-    32: { slovo: "О", display: "О" },
-    34: { slovo: "П", display: "П" },
-    44: { slovo: "Р", display: "Р" },
-    48: { slovo: "С", display: "С" },
-    54: { slovo: "Т", display: "Т" },
-    55: { slovo: "У", display: "У" },
-    56: { slovo: "Ф", display: "Ф" },
-    58: { slovo: "Х", display: "Х" },
-    59: { slovo: "Ц", display: "Ц" },
-    61: { slovo: "Ч", display: "Ч" },
-    64: { slovo: "Ш", display: "Ш" },
-    65: { slovo: "Щ", display: "Щ" },
-    66: { slovo: "Ъ", display: "Ъ" },
-    67: { slovo: "Ы", display: "Ы" },
-    68: { slovo: "Ь", display: "Ь" },
-    69: { slovo: "Э", display: "Э" },
-    70: { slovo: "Ю", display: "Ю" },
-    71: { slovo: "Я", display: "Я" },
-    123: { slovo: "быстро", display: "быстро" },
-    154: { slovo: "вечер", display: "вечер" },
-    165: { slovo: "вкусный", display: "вкусный" },
-    212: { slovo: "вчера", display: "вчера" },
-    226: { slovo: "говорить", display: "говорить" },
-    227: { slovo: "год", display: "год" },
-    236: { slovo: "город", display: "город" },
-    243: { slovo: "да", display: "да" },
-    260: { slovo: "делать", display: "делать" },
-    264: { slovo: "день", display: "день" },
-    281: { slovo: "добрый", display: "добрый" },
-    299: { slovo: "друг", display: "друг" },
-    309: { slovo: "есть", display: "есть" },
-    320: { slovo: "жаркий", display: "жарко" },
-    326: { slovo: "жена", display: "жена" },
-    329: { slovo: "женщина", display: "женщина" },
-    342: { slovo: "завтра", display: "завтра" },
-    367: { slovo: "знать", display: "знать" },
-    413: { slovo: "когда", display: "когда" },
-    427: { slovo: "кошка", display: "кошка" },
-    428: { slovo: "красивый", display: "красивый" },
-    440: { slovo: "кто?", display: "кто" },
-    468: { slovo: "любить", display: "любить" },
-    474: { slovo: "магазин", display: "магазин" },
-    488: { slovo: "месяц", display: "месяц" },
-    498: { slovo: "много", display: "много" },
-    506: { slovo: "муж", display: "муж" },
-    509: { slovo: "мужчина", display: "мужчина" },
-    552: { slovo: "неделя", display: "неделя" },
-    585: { slovo: "ночь", display: "ночь" },
-    624: { slovo: "опасный", display: "опасно" },
-    643: { slovo: "ответить", display: "отвечать" },
-    673: { slovo: "переводить", display: "переводить" },
-    681: { slovo: "писать", display: "писать" },
-    715: { slovo: "помочь", display: "помогать" },
-    718: { slovo: "понять", display: "понимать" },
-    729: { slovo: "почему", display: "почему" },
-    776: { slovo: "работать", display: "работа" },
-    830: { slovo: "сегодня", display: "сегодня" },
-    861: { slovo: "слышать", display: "слышащий" },
-    869: { slovo: "собака", display: "собака" },
-    882: { slovo: "спокойный", display: "спокойный" },
-    884: { slovo: "спросить", display: "спрашивать" },
-    940: { slovo: "ты", display: "ты" },
-    954: { slovo: "утро", display: "утро" },
-    957: { slovo: "холодный", display: "холодно" },
-    959: { slovo: "хорошо", display: "хорошо" },
-    960: { slovo: "хотеть", display: "хотеть" },
-    971: { slovo: "человек", display: "человек" },
-    982: { slovo: "что", display: "что" },
-    990: { slovo: "школа", display: "школа" },
-    997: { slovo: "я", display: "я" },
-};
-
-// Pre-compute set of valid class indices for fast lookup
-const VOGINFO_IDS = new Set(Object.keys(VOGINFO_CLASSES).map(Number));
+// Class labels are loaded from model_meta.json (meta.id2label) — all 1000 classes.
 
 /**
  * Top-K по всем 1000 классам (без фильтрации).
@@ -1118,12 +1026,10 @@ function topKFiltered(probs, k) {
 }
 
 /**
- * Get display label for a class index (uses VOGINFO mapping if available).
+ * Get display label for a class index (from model_meta.json).
  */
 function getDisplayLabel(idx) {
-    const vc = VOGINFO_CLASSES[idx];
-    if (vc) return vc.display;
-    return meta.id2label[String(idx)] || `class_${idx}`;
+    return (meta && meta.id2label && meta.id2label[String(idx)]) || `class_${idx}`;
 }
 
 // --- Sliding Window Sequence Recognition ---
