@@ -167,6 +167,11 @@ async function init() {
                         }
                     }
 
+                    // НЕ центрируем покадрово — сырые координаты.
+                    // Центрирование (x, y) по якорю первого кадра делается
+                    // один раз на весь батч в preprocessLandmarks(), чтобы
+                    // сохранить траектории движения рук (И ≠ Й).
+
                     resolve({
                         flat,
                         flat2hands,
@@ -591,6 +596,58 @@ function drawAllHandSkeletons(overlayCanvas, allHandLandmarks, videoWidth, video
     for (let h = 0; h < allHandLandmarks.length; h++) {
         drawOneHand(ctx, allHandLandmarks[h], videoWidth, videoHeight, h);
     }
+
+    // --- Рисуем якорь центрирования (перекрестие x, y) ---
+    // Якорь = середина между запястьями (2 руки) или запястье (1 рука)
+    // Центрирование x+y применяется один раз на весь батч, не покадрово
+    const nHands = Math.min(allHandLandmarks.length, 2);
+    if (nHands >= 1) {
+        let anchorX, anchorY;
+        if (nHands >= 2) {
+            anchorX = (allHandLandmarks[0][0].x + allHandLandmarks[1][0].x) / 2;
+            anchorY = (allHandLandmarks[0][0].y + allHandLandmarks[1][0].y) / 2;
+        } else {
+            anchorX = allHandLandmarks[0][0].x;
+            anchorY = allHandLandmarks[0][0].y;
+        }
+        const ax = anchorX * videoWidth;
+        const ay = anchorY * videoHeight;
+
+        ctx.save();
+        ctx.strokeStyle = '#FFD700';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([8, 6]);
+        ctx.globalAlpha = 0.7;
+
+        // Вертикальная пунктирная линия
+        ctx.beginPath();
+        ctx.moveTo(ax, 0);
+        ctx.lineTo(ax, videoHeight);
+        ctx.stroke();
+
+        // Горизонтальная пунктирная линия
+        ctx.beginPath();
+        ctx.moveTo(0, ay);
+        ctx.lineTo(videoWidth, ay);
+        ctx.stroke();
+
+        // Маркер-ромб в точке якоря (ax, ay)
+        const d = 8;
+        ctx.setLineDash([]);
+        ctx.globalAlpha = 1.0;
+        ctx.fillStyle = '#FFD700';
+        ctx.beginPath();
+        ctx.moveTo(ax, ay - d);
+        ctx.lineTo(ax + d, ay);
+        ctx.lineTo(ax, ay + d);
+        ctx.lineTo(ax - d, ay);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = '#000';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        ctx.restore();
+    }
 }
 
 function clearOverlay() {
@@ -773,8 +830,95 @@ function preprocessLandmarks(framesData) {
     const nf = meta.n_features;
     const sl = meta.seq_length;
 
+    // --- Silent hand detection ---
+    // Рука считается "тихой" (фоновой), если mean std по всем 21 точкам < 0.01.
+    // Используется только для выбора якоря, landmarks НЕ обнуляются.
+    const SILENT_THRESHOLD = 0.01;
+
+    function computeMovement(frames, offset) {
+        // Собираем (x, y) для каждой точки по всем кадрам, где рука ненулевая
+        const pts = [];
+        for (const frame of frames) {
+            if (!frame || frame.length < 126) continue;
+            const nz = frame.slice(offset, offset + 63).some(v => v !== 0);
+            if (!nz) continue;
+            const xyArr = [];
+            for (let i = 0; i < 21; i++) {
+                xyArr.push([frame[offset + i * 3], frame[offset + i * 3 + 1]]);
+            }
+            pts.push(xyArr);
+        }
+        if (pts.length < 3) return 0.0;
+        // Mean std across all 21 landmarks
+        let totalStd = 0;
+        for (let i = 0; i < 21; i++) {
+            const xs = pts.map(p => p[i][0]);
+            const ys = pts.map(p => p[i][1]);
+            const stdX = Math.sqrt(xs.reduce((s, v) => s + (v - xs.reduce((a, b) => a + b, 0) / xs.length) ** 2, 0) / xs.length);
+            const stdY = Math.sqrt(ys.reduce((s, v) => s + (v - ys.reduce((a, b) => a + b, 0) / ys.length) ** 2, 0) / ys.length);
+            totalStd += Math.sqrt(stdX ** 2 + stdY ** 2);
+        }
+        return totalStd / 21;
+    }
+
+    const leftMove = computeMovement(framesData, 0);
+    const rightMove = computeMovement(framesData, 63);
+    const leftSilent = leftMove > 0 && leftMove < SILENT_THRESHOLD;
+    const rightSilent = rightMove > 0 && rightMove < SILENT_THRESHOLD;
+
+    // --- Якорь: первый кадр с max(active hands) ---
+    // Active = ненулевая И не silent.
+    // Центрирование применяется один раз ко всем кадрам.
+    let anchorX = 0, anchorY = 0, anchorFound = false;
+
+    // Находим max количество активных рук
+    let maxActive = 0;
+    for (const frame of framesData) {
+        if (!frame || frame.length < 126) continue;
+        const lNz = frame.slice(0, 63).some(v => v !== 0) && !leftSilent;
+        const rNz = frame.slice(63, 126).some(v => v !== 0) && !rightSilent;
+        const active = (lNz ? 1 : 0) + (rNz ? 1 : 0);
+        if (active > maxActive) maxActive = active;
+    }
+
+    // Первый кадр с этим количеством — якорь
+    if (maxActive > 0) {
+        for (const frame of framesData) {
+            if (!frame || frame.length < 126) continue;
+            const lNz = frame.slice(0, 63).some(v => v !== 0) && !leftSilent;
+            const rNz = frame.slice(63, 126).some(v => v !== 0) && !rightSilent;
+            const active = (lNz ? 1 : 0) + (rNz ? 1 : 0);
+            if (active === maxActive) {
+                if (lNz && rNz) {
+                    anchorX = (frame[0] + frame[63]) / 2;
+                    anchorY = (frame[1] + frame[64]) / 2;
+                } else if (lNz) {
+                    anchorX = frame[0];
+                    anchorY = frame[1];
+                } else {
+                    anchorX = frame[63];
+                    anchorY = frame[64];
+                }
+                anchorFound = true;
+                break;
+            }
+        }
+    }
+    // Применяем один и тот же сдвиг ко всем кадрам
+    const centered = framesData.map(f => {
+        if (!anchorFound || !f) return f;
+        const c = [...f];
+        for (let i = 0; i < 21; i++) {
+            c[0  + i * 3 + 0] -= anchorX;  // Left x
+            c[0  + i * 3 + 1] -= anchorY;  // Left y
+            c[63 + i * 3 + 0] -= anchorX;  // Right x
+            c[63 + i * 3 + 1] -= anchorY;  // Right y
+        }
+        return c;
+    });
+
     // Pad/truncate each frame to n_features
-    const padded = framesData.map(f => {
+    const padded = centered.map(f => {
         if (f.length < nf) return [...f, ...new Array(nf - f.length).fill(0)];
         if (f.length > nf) return f.slice(0, nf);
         return [...f];
