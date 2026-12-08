@@ -128,11 +128,15 @@ async function init() {
                     for (let h = 0; h < Math.min(results.multiHandLandmarks.length, 2); h++) {
                         const hLandmarks = results.multiHandLandmarks[h];
                         // Determine Left/Right from multiHandedness
-                        let handLabel = 'Right';
-                        if (results.multiHandedness && results.multiHandedness[h]) {
-                            handLabel = results.multiHandedness[h][0].label || results.multiHandedness[h][0].categoryName || 'Right';
-                        }
-                        const offset = (handLabel === 'Left') ? 0 : 63;
+                        let offset = h * 63; // fallback: order as-is
+                        try {
+                            if (results.multiHandedness && results.multiHandedness[h]) {
+                                const cls = results.multiHandedness[h];
+                                const lbl = Array.isArray(cls) ? (cls[0].label || cls[0].categoryName) : (cls.label || cls.categoryName);
+                                if (lbl === 'Left') offset = 0;
+                                else if (lbl === 'Right') offset = 63;
+                            }
+                        } catch(e) { /* use fallback offset */ }
                         for (let j = 0; j < hLandmarks.length; j++) {
                             flat2hands[offset + j * 3 + 0] = hLandmarks[j].x;
                             flat2hands[offset + j * 3 + 1] = hLandmarks[j].y;
