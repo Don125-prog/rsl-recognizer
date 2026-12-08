@@ -1106,28 +1106,15 @@ const VOGINFO_CLASSES = {
 const VOGINFO_IDS = new Set(Object.keys(VOGINFO_CLASSES).map(Number));
 
 /**
- * Filter softmax probabilities to only VOGINFO classes, renormalize, return top-K.
- * This is the key improvement: instead of picking from 1000 classes,
- * we redistribute probability mass among ~86 target classes.
+ * Top-K по всем 1000 классам (без фильтрации).
  */
 function topKFiltered(probs, k) {
-    // Extract only VOGINFO class probabilities
-    let sum = 0;
-    const filtered = [];
-    for (const idStr of Object.keys(VOGINFO_CLASSES)) {
-        const idx = Number(idStr);
-        if (idx < probs.length) {
-            filtered.push({ prob: probs[idx], idx });
-            sum += probs[idx];
-        }
+    const all = [];
+    for (let i = 0; i < probs.length; i++) {
+        all.push({ prob: probs[i], idx: i });
     }
-    // Renormalize
-    if (sum > 0) {
-        for (const f of filtered) f.prob /= sum;
-    }
-    // Sort descending
-    filtered.sort((a, b) => b.prob - a.prob);
-    return filtered.slice(0, k);
+    all.sort((a, b) => b.prob - a.prob);
+    return all.slice(0, k);
 }
 
 /**
@@ -1143,7 +1130,7 @@ function getDisplayLabel(idx) {
 
 const WINDOW_SIZE = 30;   // frames per window (will be interpolated to SEQ_LENGTH=64)
 const WINDOW_STEP = 10;   // step in frames between windows
-const CONFIDENCE_THRESHOLD = 0.15; // raised from 0.10 — with 86 classes, can be stricter
+const CONFIDENCE_THRESHOLD = 0.05; // 1000 classes — probabilities spread thinner
 
 /**
  * Run sliding window classification over an array of raw landmark frames.
@@ -1584,13 +1571,15 @@ function escapeHtml(str) {
 // ===================================================================
 
 /**
- * Build sorted list of VOGinfo classes for the annotation picker.
+ * Build sorted list of all classes for the annotation picker (from model_meta.json).
  */
 function getAnnotationClassList() {
     const list = [];
-    for (const [id, info] of Object.entries(VOGINFO_CLASSES)) {
-        if (info.display === 'no_event') continue;
-        list.push({ id: Number(id), slovo: info.slovo, display: info.display });
+    if (meta && meta.id2label) {
+        for (const [id, label] of Object.entries(meta.id2label)) {
+            if (label === 'no_event') continue;
+            list.push({ id: Number(id), slovo: label, display: label });
+        }
     }
     list.sort((a, b) => a.display.localeCompare(b.display, 'ru'));
     return list;
@@ -1671,12 +1660,12 @@ function saveAnnotation() {
     }
 
     const classId = Number(select.value);
-    const info = VOGINFO_CLASSES[classId];
+    const label = meta.id2label[String(classId)] || `class_${classId}`;
     const frames = modal._framesData;
 
     annotationDataset.push({
-        label: info.display,
-        slovo: info.slovo,
+        label: label,
+        slovo: label,
         classId: classId,
         frames: frames,
         nFeatures: modal._nFeatures || N_FEATURES,
