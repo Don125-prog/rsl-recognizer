@@ -123,14 +123,20 @@ async function init() {
                         flat.push(lm.x, lm.y, lm.z);
                     }
 
-                    // Both hands — for annotation (126 features: hand1 + hand2, zeros if missing)
+                    // Both hands — Left at [0..62], Right at [63..125], matching training layout
                     const flat2hands = new Array(126).fill(0);
                     for (let h = 0; h < Math.min(results.multiHandLandmarks.length, 2); h++) {
                         const hLandmarks = results.multiHandLandmarks[h];
+                        // Determine Left/Right from multiHandedness
+                        let handLabel = 'Right';
+                        if (results.multiHandedness && results.multiHandedness[h]) {
+                            handLabel = results.multiHandedness[h][0].label || results.multiHandedness[h][0].categoryName || 'Right';
+                        }
+                        const offset = (handLabel === 'Left') ? 0 : 63;
                         for (let j = 0; j < hLandmarks.length; j++) {
-                            flat2hands[h * 63 + j * 3 + 0] = hLandmarks[j].x;
-                            flat2hands[h * 63 + j * 3 + 1] = hLandmarks[j].y;
-                            flat2hands[h * 63 + j * 3 + 2] = hLandmarks[j].z;
+                            flat2hands[offset + j * 3 + 0] = hLandmarks[j].x;
+                            flat2hands[offset + j * 3 + 1] = hLandmarks[j].y;
+                            flat2hands[offset + j * 3 + 2] = hLandmarks[j].z;
                         }
                     }
 
