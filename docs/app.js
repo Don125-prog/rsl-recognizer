@@ -26,8 +26,9 @@ let annotationDataset = []; // array of { label, slovo, frames: [[126 floats], .
 let skeletonPlaying = false;
 let skeletonAnimId = null;
 
-const MODEL_PATH  = 'model/gesture_classifier.onnx';
-const META_PATH   = 'model/model_meta.json';
+// v4: scale norm + velocity (252 признака), top-1 65,8 % на тесте Slovo
+const MODEL_PATH  = 'model/export_2hands/gesture_classifier_2h.onnx';
+const META_PATH   = 'model/export_2hands/model_meta.json';
 const SEQ_LENGTH  = 64;
 const N_FEATURES  = 126;
 const TOP_K       = 5;
@@ -81,6 +82,8 @@ async function init() {
             norm_std:  new Float32Array(raw.norm_std  || []),
             seq_length: raw.seq_length || SEQ_LENGTH,
             n_features: raw.n_features || N_FEATURES,
+            // число «сырых» признаков кадра (координаты двух рук); для v4 = 126, n_features = 252
+            n_raw_features: raw.n_raw_features || raw.n_features || N_FEATURES,
         };
         // Fix std zeros
         for (let i = 0; i < meta.norm_std.length; i++) {
@@ -407,7 +410,7 @@ function recordWebcam(durationSec, mode) {
     canvas.height = vid.videoHeight || 480;
     const ctx = canvas.getContext('2d');
 
-    const fps = 15;
+    const fps = WEBCAM_FPS;
     let count = 0;
     const maxFrames = fps * durationSec;
     let remaining = durationSec;
@@ -498,9 +501,9 @@ async function runPhraseOnFrames(framesData) {
         const windows = await slidingWindowClassify(validFrames, (done, total) => {
             const pct = 50 + Math.round((done / total) * 40);
             setProgress(pct, `Классификация: окно ${done}/${total}`);
-        });
+        }, WEBCAM_FPS);
 
-        const sequence = collapseWithVoting(windows);
+        const sequence = collapseRuns(windows);
         console.log('[RSL] Webcam phrase result:', sequence.map(s => s.label));
 
         setProgress(100, 'Готово');
@@ -745,7 +748,7 @@ function extractLandmarksFromCanvas(canvas) {
     });
 }
 
-async function extractLandmarksFromVideo(videoEl) {
+async function extractLandmarksFromVideo(videoEl, opts = {}) {
     const canvas = document.createElement('canvas');
     const ctx = canvas.getContext('2d');
     const frames = [];
@@ -767,9 +770,13 @@ async function extractLandmarksFromVideo(videoEl) {
         throw new Error('Не удалось определить длительность видео');
     }
 
-    // Sample up to 90 frames across the video duration
-    const maxFrames = 90;
-    const step = Math.max(duration / maxFrames, 1 / 30);
+    // Режим жеста: до 90 кадров на всё видео (длина всё равно приводится к 64).
+    // Режим фразы: фиксированная частота opts.fps, чтобы окно имело постоянную длительность.
+    const maxFrames = opts.maxFrames || 90;
+    const step = opts.fps
+        ? Math.max(1 / opts.fps, duration / maxFrames)
+        : Math.max(duration / maxFrames, 1 / 30);
+    videoEl._extractFps = 1 / step;
     const times = [];
     for (let t = 0; t < duration; t += step) times.push(t);
     if (times.length === 0) times.push(0);
@@ -917,30 +924,74 @@ function preprocessLandmarks(framesData) {
         return c;
     });
 
-    // Pad/truncate each frame to n_features
-    const padded = centered.map(f => {
-        if (f.length < nf) return [...f, ...new Array(nf - f.length).fill(0)];
-        if (f.length > nf) return f.slice(0, nf);
+    return featuresFromCentered(centered);
+}
+
+/**
+ * Нормализация масштаба кисти (как normalize_hand_scale в обучении v4):
+ * координаты каждой руки делятся на расстояние запястье (0) → основание среднего пальца (9).
+ * Пустая рука (все нули) и вырожденный масштаб пропускаются.
+ */
+function scaleNormalizeFrame(frame) {
+    const out = frame.slice();
+    const MIN_SCALE = 1e-4;
+    for (const off of [0, 63]) {
+        let allZero = true;
+        for (let i = off; i < off + 63; i++) { if (frame[i] !== 0) { allZero = false; break; } }
+        if (allZero) continue;
+        const dx = frame[off + 27] - frame[off];
+        const dy = frame[off + 28] - frame[off + 1];
+        const dz = frame[off + 29] - frame[off + 2];
+        const scale = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        if (scale < MIN_SCALE) continue;
+        for (let i = off; i < off + 63; i++) out[i] = frame[i] / scale;
+    }
+    return out;
+}
+
+/**
+ * Признаки из уже центрированных кадров (повторяет process_frames + нормализацию из обучения).
+ * v4: scale norm → ресэмплинг до seq_length → скорости → z-score (252 признака).
+ * Старые модели (n_features == n_raw_features): только ресэмплинг и z-score.
+ */
+function featuresFromCentered(centered) {
+    const nf = meta.n_features;
+    const nr = meta.n_raw_features;
+    const sl = meta.seq_length;
+    const withVelocity = nf === 2 * nr;
+
+    // Pad/truncate each frame to n_raw_features
+    let padded = centered.map(f => {
+        if (f.length < nr) return [...f, ...new Array(nr - f.length).fill(0)];
+        if (f.length > nr) return f.slice(0, nr);
         return [...f];
     });
+    if (withVelocity) padded = padded.map(scaleNormalizeFrame);
 
-    // Interpolate to seq_length
+    // Interpolate to seq_length (линейная интерполяция, как np.interp)
     const nFrames = padded.length;
-    const result = new Float32Array(sl * nf);
-
+    const pos = new Float32Array(sl * nr);
     if (nFrames === 1) {
         for (let t = 0; t < sl; t++)
-            for (let j = 0; j < nf; j++)
-                result[t * nf + j] = padded[0][j];
+            for (let j = 0; j < nr; j++)
+                pos[t * nr + j] = padded[0][j];
     } else {
-        for (let j = 0; j < nf; j++) {
-            const col = padded.map(f => f[j]);
-            for (let t = 0; t < sl; t++) {
-                const frac = t / (sl - 1) * (nFrames - 1);
-                const lo = Math.floor(frac);
-                const hi = Math.min(lo + 1, nFrames - 1);
-                const w = frac - lo;
-                result[t * nf + j] = col[lo] * (1 - w) + col[hi] * w;
+        for (let t = 0; t < sl; t++) {
+            const frac = t / (sl - 1) * (nFrames - 1);
+            const lo = Math.floor(frac);
+            const hi = Math.min(lo + 1, nFrames - 1);
+            const w = frac - lo;
+            for (let j = 0; j < nr; j++)
+                pos[t * nr + j] = padded[lo][j] * (1 - w) + padded[hi][j] * w;
+        }
+    }
+
+    const result = new Float32Array(sl * nf);
+    for (let t = 0; t < sl; t++) {
+        for (let j = 0; j < nr; j++) {
+            result[t * nf + j] = pos[t * nr + j];
+            if (withVelocity) {
+                result[t * nf + nr + j] = t === 0 ? 0 : pos[t * nr + j] - pos[(t - 1) * nr + j];
             }
         }
     }
@@ -1034,17 +1085,25 @@ function getDisplayLabel(idx) {
 
 // --- Sliding Window Sequence Recognition ---
 
-const WINDOW_SIZE = 30;   // frames per window (will be interpolated to SEQ_LENGTH=64)
-const WINDOW_STEP = 10;   // step in frames between windows
-const CONFIDENCE_THRESHOLD = 0.05; // 1000 classes — probabilities spread thinner
+// Параметры подобраны на 400 синтетических фразах из теста Slovo (experiments_seq/):
+// лучший WER 60,5 % при окне 32 кадра и шаге 16 кадров на 30 к/с, порог 0,2.
+// Окно задаётся во времени, чтобы одинаково работать для видео (30 к/с) и веб-камеры (15 к/с).
+const WINDOW_SEC = 32 / 30;
+const STEP_SEC   = 16 / 30;
+const CONFIDENCE_THRESHOLD = 0.2;
+const SEQ_VIDEO_FPS = 30;
+const SEQ_VIDEO_MAX_FRAMES = 900; // до 30 с видео в режиме фразы
+const WEBCAM_FPS = 15;
 
 /**
  * Run sliding window classification over an array of raw landmark frames.
  * Each window of WINDOW_SIZE frames is preprocessed and classified independently.
  * Returns array of { label, prob, startFrame, endFrame } for each window.
  */
-async function slidingWindowClassify(allFrames, progressCallback) {
-    console.log(`[RSL] Sliding window: ${allFrames.length} frames, window=${WINDOW_SIZE}, step=${WINDOW_STEP}`);
+async function slidingWindowClassify(allFrames, progressCallback, fps = SEQ_VIDEO_FPS) {
+    const WINDOW_SIZE = Math.max(8, Math.round(WINDOW_SEC * fps));
+    const WINDOW_STEP = Math.max(1, Math.round(STEP_SEC * fps));
+    console.log(`[RSL] Sliding window: ${allFrames.length} frames @${fps.toFixed(1)} fps, window=${WINDOW_SIZE}, step=${WINDOW_STEP}`);
     const windows = [];
     const totalWindows = Math.max(1, Math.floor((allFrames.length - WINDOW_SIZE) / WINDOW_STEP) + 1);
 
@@ -1071,7 +1130,7 @@ async function slidingWindowClassify(allFrames, progressCallback) {
         const label = getDisplayLabel(top1.idx);
         console.log(`[RSL] Window ${i}-${i+WINDOW_SIZE}: ${label} ${(top1.prob*100).toFixed(1)}% ${top1.prob >= CONFIDENCE_THRESHOLD ? '✓' : '✗'}`);
         windows.push({
-            label: top1.prob >= CONFIDENCE_THRESHOLD ? label : null,
+            label: (top1.prob >= CONFIDENCE_THRESHOLD && label !== 'no_event') ? label : null,
             prob: top1.prob,
             idx: top1.idx,
             top5: top5.map(t => ({ label: getDisplayLabel(t.idx), prob: t.prob, idx: t.idx })),
@@ -1094,13 +1153,40 @@ async function slidingWindowClassify(allFrames, progressCallback) {
         const label = getDisplayLabel(top1.idx);
         console.log(`[RSL] Short video: ${label} ${(top1.prob*100).toFixed(1)}% ${top1.prob >= CONFIDENCE_THRESHOLD ? '✓' : '✗'}`);
         windows.push({
-            label: top1.prob >= CONFIDENCE_THRESHOLD ? label : null,
+            label: (top1.prob >= CONFIDENCE_THRESHOLD && label !== 'no_event') ? label : null,
             prob: top1.prob, idx: top1.idx,
             startFrame: 0, endFrame: allFrames.length - 1,
         });
     }
 
     return windows;
+}
+
+/**
+ * Декодирование, проверенное в эксперименте (раздел 4.3 отчёта):
+ * окна без метки (no_event / низкая уверенность) разрывают серию,
+ * серия одинаковых меток схлопывается в одну глоссу,
+ * одинаковые глоссы подряд (через паузу) не дублируются.
+ */
+function collapseRuns(windows) {
+    const out = [];
+    let cur = null;
+    const flush = () => {
+        if (cur && !(out.length && out[out.length - 1].label === cur.label)) out.push(cur);
+        cur = null;
+    };
+    for (const w of windows) {
+        if (!w.label) { flush(); continue; }
+        if (cur && cur.label === w.label) {
+            cur.endFrame = w.endFrame;
+            cur.prob = Math.max(cur.prob, w.prob);
+        } else {
+            flush();
+            cur = { label: w.label, prob: w.prob, startFrame: w.startFrame, endFrame: w.endFrame };
+        }
+    }
+    flush();
+    return out;
 }
 
 /**
@@ -1190,8 +1276,9 @@ async function recognizeSequence() {
         videoEl.pause();
         videoEl.muted = true;
 
-        const frames = await extractLandmarksFromVideo(videoEl);
+        const frames = await extractLandmarksFromVideo(videoEl, { fps: SEQ_VIDEO_FPS, maxFrames: SEQ_VIDEO_MAX_FRAMES });
         const validCount = frames.filter(f => f.some(v => v !== 0)).length;
+        const seqFps = videoEl._extractFps || SEQ_VIDEO_FPS;
 
         if (validCount === 0) {
             showSequenceResults([], 'Рука не обнаружена ни в одном кадре');
@@ -1204,14 +1291,14 @@ async function recognizeSequence() {
         const windows = await slidingWindowClassify(frames, (done, total) => {
             const pct = 65 + Math.round((done / total) * 25);
             setProgress(pct, `Классификация: окно ${done}/${total}`);
-        });
+        }, seqFps);
 
         console.log('[RSL] Window results:', windows.filter(w => w.label).map(w =>
             `${w.label} (${(w.prob*100).toFixed(1)}%) [f${w.startFrame}-${w.endFrame}]`
         ));
 
-        const sequence = collapseWithVoting(windows);
-        console.log('[RSL] Collapsed sequence (with voting):', sequence.map(s => s.label));
+        const sequence = collapseRuns(windows);
+        console.log('[RSL] Collapsed sequence:', sequence.map(s => s.label));
 
         setProgress(100, 'Готово');
         showSequenceResults(sequence, null, windows);
