@@ -7,7 +7,8 @@
 // --- Global State ---
 let onnxSession = null;
 let meta = null;       // { id2label, norm_mean, norm_std, seq_length, n_features }
-let mpHands = null;
+let handLandmarker = null;   // MediaPipe Tasks HandLandmarker (VIDEO mode)
+let mpClockMs = 0;           // монотонные метки времени для detectForVideo
 let webcamStream = null;
 let isRecording = false;
 let recordedFrames = [];
@@ -15,7 +16,6 @@ let recordedFrames2h = []; // 2-hand landmarks for annotation (126 features)
 let recordTimer = null;
 
 // Resolver for MediaPipe callback — set once, resolved per-frame
-let mpResolve = null;
 let isProcessing = false;
 let webcamSkeletonId = null; // requestAnimationFrame ID for live skeleton
 
@@ -27,6 +27,8 @@ let skeletonPlaying = false;
 let skeletonAnimId = null;
 
 // v4: scale norm + velocity (252 признака), top-1 65,8 % на тесте Slovo
+const TASKS_VISION_VERSION = '1.4.0';
+const HAND_MODEL_PATH = 'model/hand_landmarker.task'; // тот же файл, что в extract_parallel.py
 const MODEL_PATH  = 'model/export_2hands/gesture_classifier_2h.onnx';
 const META_PATH   = 'model/export_2hands/model_meta.json';
 const SEQ_LENGTH  = 64;
@@ -98,98 +100,21 @@ async function init() {
         });
         console.log('[RSL] ONNX session created, inputs:', onnxSession.inputNames, 'outputs:', onnxSession.outputNames);
 
-        // 3. Init MediaPipe Hands
-        showLoading('Инициализация MediaPipe Hands...');
-        mpHands = new Hands({
-            locateFile: (file) =>
-                `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${file}`,
-        });
-        mpHands.setOptions({
-            maxNumHands: 2,
-            modelComplexity: 1,
-            minDetectionConfidence: 0.5,
+        // 3. Init MediaPipe HandLandmarker (Tasks API) — та же модель и тот же режим VIDEO,
+        // что использовались при извлечении обучающих landmarks (extract_parallel.py).
+        showLoading('Инициализация MediaPipe HandLandmarker...');
+        const vision = await import(`https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${TASKS_VISION_VERSION}/vision_bundle.mjs`);
+        const fileset = await vision.FilesetResolver.forVisionTasks(
+            `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${TASKS_VISION_VERSION}/wasm`);
+        handLandmarker = await vision.HandLandmarker.createFromOptions(fileset, {
+            baseOptions: { modelAssetPath: HAND_MODEL_PATH, delegate: 'CPU' },
+            runningMode: 'VIDEO',
+            numHands: 2,
+            minHandDetectionConfidence: 0.5,
+            minHandPresenceConfidence: 0.5,
             minTrackingConfidence: 0.5,
         });
-
-        // Set onResults ONCE — it resolves the current mpResolve promise
-        // Returns flat (1 hand, for skeleton drawing), flat2hands (both hands, 126 floats — used for classifier),
-        // and landmarks for all hands (for drawing)
-        mpHands.onResults((results) => {
-            if (mpResolve) {
-                const resolve = mpResolve;
-                mpResolve = null;
-                if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
-                    // First hand — for current classifier (63 features)
-                    const hand = results.multiHandLandmarks[0];
-                    const flat = [];
-                    for (const lm of hand) {
-                        flat.push(lm.x, lm.y, lm.z);
-                    }
-
-                    // Both hands — Left at [0..62], Right at [63..125], matching training layout
-                    // Videos in Slovo and webcam are mirrored: Left hand has higher x, Right has lower x
-                    const flat2hands = new Array(126).fill(0);
-                    const nHands = Math.min(results.multiHandLandmarks.length, 2);
-                    if (nHands === 2) {
-                        // Two hands: determine Left/Right by average x-coordinate (more stable than multiHandedness)
-                        const avgX = [];
-                        for (let h = 0; h < 2; h++) {
-                            let sx = 0;
-                            for (let j = 0; j < results.multiHandLandmarks[h].length; j++) {
-                                sx += results.multiHandLandmarks[h][j].x;
-                            }
-                            avgX.push(sx / results.multiHandLandmarks[h].length);
-                        }
-                        // Mirrored video: higher avgX = Left hand (offset 0), lower avgX = Right hand (offset 63)
-                        const leftIdx = avgX[0] >= avgX[1] ? 0 : 1;
-                        const rightIdx = 1 - leftIdx;
-                        for (let j = 0; j < results.multiHandLandmarks[leftIdx].length; j++) {
-                            flat2hands[0 + j * 3 + 0] = results.multiHandLandmarks[leftIdx][j].x;
-                            flat2hands[0 + j * 3 + 1] = results.multiHandLandmarks[leftIdx][j].y;
-                            flat2hands[0 + j * 3 + 2] = results.multiHandLandmarks[leftIdx][j].z;
-                        }
-                        for (let j = 0; j < results.multiHandLandmarks[rightIdx].length; j++) {
-                            flat2hands[63 + j * 3 + 0] = results.multiHandLandmarks[rightIdx][j].x;
-                            flat2hands[63 + j * 3 + 1] = results.multiHandLandmarks[rightIdx][j].y;
-                            flat2hands[63 + j * 3 + 2] = results.multiHandLandmarks[rightIdx][j].z;
-                        }
-                    } else if (nHands === 1) {
-                        // One hand: use multiHandedness label, fallback to offset 0 (Left)
-                        let offset = 0;
-                        try {
-                            if (results.multiHandedness && results.multiHandedness[0]) {
-                                const cls = results.multiHandedness[0];
-                                const lbl = Array.isArray(cls) ? (cls[0].label || cls[0].categoryName) : (cls.label || cls.categoryName);
-                                if (lbl === 'Right') offset = 63;
-                            }
-                        } catch(e) { /* fallback: Left */ }
-                        for (let j = 0; j < results.multiHandLandmarks[0].length; j++) {
-                            flat2hands[offset + j * 3 + 0] = results.multiHandLandmarks[0][j].x;
-                            flat2hands[offset + j * 3 + 1] = results.multiHandLandmarks[0][j].y;
-                            flat2hands[offset + j * 3 + 2] = results.multiHandLandmarks[0][j].z;
-                        }
-                    }
-
-                    // НЕ центрируем покадрово — сырые координаты.
-                    // Центрирование (x, y) по якорю первого кадра делается
-                    // один раз на весь батч в preprocessLandmarks(), чтобы
-                    // сохранить траектории движения рук (И ≠ Й).
-
-                    resolve({
-                        flat,
-                        flat2hands,
-                        landmarks: hand,
-                        allHandLandmarks: results.multiHandLandmarks,
-                    });
-                } else {
-                    resolve(null);
-                }
-            }
-        });
-
-        // Initialize MediaPipe — this loads the WASM/WebGL model
-        await mpHands.initialize();
-        console.log('[RSL] MediaPipe Hands initialized');
+        console.log('[RSL] MediaPipe HandLandmarker initialized');
 
         hideLoading();
         setupDragDrop();
@@ -737,14 +662,53 @@ function stopSkeletonPlayback() {
 }
 
 // --- Landmark Extraction ---
-function extractLandmarksFromCanvas(canvas) {
-    return new Promise((resolve, reject) => {
-        mpResolve = resolve;
-        mpHands.send({ image: canvas }).catch((err) => {
-            console.warn('[RSL] MediaPipe send error:', err);
-            mpResolve = null;
-            resolve(null);
-        });
+/**
+ * Landmarks одного кадра через HandLandmarker.detectForVideo.
+ * Раскладка по слотам повторяет extract_parallel.py:
+ *  - 2 руки: слот 0..62 — рука с бОльшим средним x, слот 63..125 — с меньшим;
+ *  - 1 рука: по метке handedness ('Right' → 63..125, иначе 0..62).
+ * timestampMs — время кадра; метки обязаны строго возрастать, поэтому приводятся к монотонным.
+ */
+function extractLandmarksFromCanvas(canvas, timestampMs) {
+    let ts = (timestampMs === undefined) ? performance.now() : timestampMs;
+    ts = Math.max(Math.round(ts), mpClockMs + 1);
+    mpClockMs = ts;
+    let res;
+    try {
+        res = handLandmarker.detectForVideo(canvas, ts);
+    } catch (err) {
+        console.warn('[RSL] HandLandmarker error:', err);
+        return Promise.resolve(null);
+    }
+    const lms = (res && res.landmarks) || [];
+    if (lms.length === 0) return Promise.resolve(null);
+
+    const flat2hands = new Array(126).fill(0);
+    const put = (hand, off) => {
+        for (let j = 0; j < hand.length; j++) {
+            flat2hands[off + j * 3 + 0] = hand[j].x;
+            flat2hands[off + j * 3 + 1] = hand[j].y;
+            flat2hands[off + j * 3 + 2] = hand[j].z;
+        }
+    };
+    if (lms.length >= 2) {
+        const avgX = [0, 1].map(h => lms[h].reduce((s, p) => s + p.x, 0) / lms[h].length);
+        const leftIdx = avgX[0] >= avgX[1] ? 0 : 1;
+        put(lms[leftIdx], 0);
+        put(lms[1 - leftIdx], 63);
+    } else {
+        const cat = res.handedness && res.handedness[0] && res.handedness[0][0];
+        const label = cat && (cat.categoryName || cat.displayName);
+        put(lms[0], label === 'Right' ? 63 : 0);
+    }
+    const flat = [];
+    for (const p of lms[0]) flat.push(p.x, p.y, p.z);
+    // НЕ центрируем покадрово — центрирование по якорю делается один раз в preprocessLandmarks().
+    return Promise.resolve({
+        flat,
+        flat2hands,
+        landmarks: lms[0],
+        allHandLandmarks: lms.slice(0, 2),
     });
 }
 
@@ -770,13 +734,13 @@ async function extractLandmarksFromVideo(videoEl, opts = {}) {
         throw new Error('Не удалось определить длительность видео');
     }
 
-    // Режим жеста: до 90 кадров на всё видео (длина всё равно приводится к 64).
-    // Режим фразы: фиксированная частота opts.fps, чтобы окно имело постоянную длительность.
-    const maxFrames = opts.maxFrames || 90;
-    const step = opts.fps
-        ? Math.max(1 / opts.fps, duration / maxFrames)
-        : Math.max(duration / maxFrames, 1 / 30);
+    // Как при обучении: все кадры с частотой ~30 к/с (opts.fps), не больше maxFrames.
+    const fps = opts.fps || 30;
+    const maxFrames = opts.maxFrames || 300;
+    const step = Math.max(1 / fps, duration / maxFrames);
     videoEl._extractFps = 1 / step;
+    // Новое видео — новый отсчёт времени для трекера (с разрывом от предыдущего).
+    const tsBase = mpClockMs + 1000;
     const times = [];
     for (let t = 0; t < duration; t += step) times.push(t);
     if (times.length === 0) times.push(0);
@@ -796,7 +760,7 @@ async function extractLandmarksFromVideo(videoEl, opts = {}) {
         ctx.drawImage(videoEl, 0, 0);
 
         // Extract landmarks via MediaPipe
-        const result = await extractLandmarksFromCanvas(canvas);
+        const result = await extractLandmarksFromCanvas(canvas, tsBase + times[idx] * 1000);
         if (result) {
             frames.push(result.flat2hands);
             handDetected++;

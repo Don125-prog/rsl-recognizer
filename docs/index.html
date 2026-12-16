@@ -127,7 +127,7 @@
 </div>
 
 <!-- MediaPipe Hands -->
-<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.min.js" crossorigin></script>
+<!-- MediaPipe HandLandmarker (@mediapipe/tasks-vision) загружается из app.js через import(); legacy @mediapipe/hands удалён: он конфликтует с tasks-vision и даёт другие landmarks, чем при обучении -->
 <!-- ONNX Runtime Web -->
 <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.17.0/dist/ort.min.js"></script>
 <!-- App -->
